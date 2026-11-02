@@ -117,7 +117,8 @@ export async function checkSymbol(command: Command, get: Get): Promise<void> {
   if (
     command.kind !== 'deploy' &&
     command.kind !== 'deployProgressive' &&
-    command.kind !== 'deployProgressiveV2'
+    command.kind !== 'deployProgressiveV2' &&
+    command.kind !== 'deployCurve'
   )
     return;
   requireThat(!BLOCKED_SET.has(command.symbol), TICKER_RESERVED_ERROR);

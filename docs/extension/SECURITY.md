@@ -2,7 +2,7 @@
 
 ## Reused protocol, not a new chain
 
-The extension imports the active QLYP-v1 command parser, canonical encoders, Quantus address/extrinsic codec and pinned WASM glue from this repository. It changes neither token consensus rules nor the QLYP-v1 fee rules: creating a token and inscribing a Quark cost a 25 USD target converted at the on-chain rate of the [fee schedule](PROTOCOL-FEES.md) (the fixed legacy fees of 1 QTC and 0.1 QTC without a schedule and before it; on mainnet the schedule runs from block 218,350, and below it this wallet signs both at the legacy fees from both witnesses' tip attestation), mint 0.01 QTC, lot n of a progressive token 0.1 to 0.5 QTC (progressive-1000-v1) or 0.01 to 0.44 QTC (progressive-1000-v2) by tier, 1% sale fee paid by the buyer, all to the fixed Qlyphs fee account. `sendQtc` is a native transfer, not a token purchase. Purchases require finalized bilateral reservations and canonical batch settlement.
+The extension imports the active QLYP-v1 command parser, canonical encoders, Quantus address/extrinsic codec and pinned WASM glue from this repository. It changes neither token consensus rules nor the QLYP-v1 fee rules: creating a token and inscribing a Quark cost a 25 USD target converted at the on-chain rate of the [fee schedule](PROTOCOL-FEES.md) (the fixed legacy fees of 1 QTC and 0.1 QTC without a schedule and before it; on mainnet the schedule runs from block 218,350, and below it this wallet signs both at the legacy fees from both witnesses' tip view), mint 0.01 QTC, lot n of a progressive token 0.1 to 0.5 QTC (progressive-1000-v1) or 0.01 to 0.44 QTC (progressive-1000-v2) by tier, 1% sale fee paid by the buyer, all to the fixed Qlyphs fee account. `sendQtc` is a native transfer, not a token purchase. Purchases require finalized bilateral reservations and canonical batch settlement.
 
 ## Privilege boundaries
 
@@ -46,19 +46,167 @@ unsigned/provisional. It does not run an independent full node, indexer or light
 
 Development **purchases** and **progressive lot mints** additionally require QPA1 agreement from
 every compiled witness operator, and so do **token creation and inscriptions** once a fee schedule
-is active: their fee comes from the rate in a tip attestation of both witnesses (see the Qlyphs fee
-paragraph below). A lot mint uses a tip attestation: both witnesses sign the state at
-the best block X of the wallet's node (with one more try on a fresh best block, never an older
-one), under a statement domain of its own, so it can never
-stand in for a finalized checkpoint. The review's token, lot number, amount, Qlyphs fee and mint
-right come from that state, not from the API. The wallet derives the call from it and asks the API
+is active: their fee comes from the rate in both witnesses' tip view (see the Qlyphs fee
+paragraph below). A purchase verifies a whole finalized snapshot (at most 16 MiB); every other
+attested operation verifies a **view**: both witnesses sign only the records it reads, read from the
+state at the best block X of the wallet's node (with one more try on a fresh best block, never an
+older one), together with the root of that whole state, under a statement domain of their own
+(`Qlyphs/QPA1/view`, with its finality, `tip`), so a view can never stand in for a finalized
+checkpoint or for a whole state, nor the other way round. The wallet waits at most 15 s for each
+attested read request, each try and a purchase's snapshot included, as it does for its other reads. A view is at most
+64 KiB whatever the size of the state, and the wallet reads nothing outside it: any other read throws instead of reading as
+an absent record. A lot mint's view holds the token's entry, its mint right included, and the
+account's balance of it. The review's token, lot number, amount, Qlyphs fee and mint
+right come from that view, not from the API. The wallet derives the call from it and asks the API
 to prepare the lot at X; the prepared call and block must match exactly. It signs with a mortal era
 born exactly at X: the payment is valid only on chains that contain the attested
 state, where the right is current or already used, and a reorganization that drops X only makes it
 invalid. Right before signing the context must still be X. A lot taken in between is refused
 before signing when the API's live view shows it; one taken after signing makes the transaction
 fail on chain before its payment, so only the network fee is spent.
-Mint sessions take each lot from fresh tip attestations without a lot expectation: the next lot is whatever attested state names, within the approved terms. A payment's outcome comes from attested state at its inclusion block: minted (the right is anchored at the payment, the minted amount advanced and the account received the lot), lost race (the right was used before the payment, by another buyer's mint or a transaction that only used it, and the account received nothing), or anything else, which stops the session. The last lot leaves no right to place its use at the payment's position, and the wallet does not take its node's word for whose use it was, so a session never counts the last lot itself: it ends `unverified` with that payment held at its worst case, and the wallet's history (Activity) gives its result. A lost race beyond the retries the terms allow (`maxAttempts - maxLots`) ends the session (`race-lost`), so with no retry the first one does. No outcome uses the position the wallet's node reports for a payment until the wallet proves it from a block both witnesses attested: each header down to the inclusion block hashes (Poseidon2) to the hash its child names, the block's body matches its header's extrinsics root exactly, and the payment's signed bytes are the extrinsic at that index. Node data that fails a check ends the session `unverified` for good, a node that does not answer ends it `unavailable`, and neither falls back to the node's word, so a misreported position cannot turn another buyer's settlement into a counted lot or admit another signature. Account nonces and balances, the best and finalized blocks and canonical hashes remain the node's claims, used only to stop or wait; the lot and spend caps still rest only on attested balances and on the fixed fee of each signed payment. A recorded inclusion that leaves the node's chain ends a running session. Neither a reorganization nor the service's reported status can add authority: when one contradicts what the session recorded (an inclusion that left the chain, or a final status in the wallet's history that differs from the recorded outcome), the payments it can affect are put in doubt for good. The verdict that admitted the next signature is kept and admission never reads the doubt; the doubted payments only leave the verified counts and show as unresolved, then settled once final in history, whose Activity entry gives their result, and their Qlyphs fees and tickets stay reserved until then. The stored ledger check refuses a record whose doubt and reorganized flag disagree or that reserved a payment after its retries were used up (only for a running record saved under the lost-race rule: an ended record never signs again, and wallets before the rule signed until maxAttempts, so ended records are not held to the retry count, and a running record without doubt flags, cut off under such a wallet, loads and is ended like any record no controller owns), and it checks the caps both with the doubt and as if nothing were in doubt.
+Mint sessions take each lot from fresh tip views of the token (its entry and the account's balance of it) without a lot expectation: the next lot is whatever attested state names, within the approved terms. A payment's outcome comes from attested state at its inclusion block: minted (the right is anchored at the payment, the minted amount advanced and the account received the lot), lost race (the right was used before the payment, by another buyer's mint or a transaction that only used it, and the account received nothing), recorded after closure (where v2 lot issuance closed: the token's attested closure names the payment's own position, nothing was minted or credited, and the refund it records for this account is the payment's fee; the payment counts as spent, is paid in tokens when the token moves to the curve, and the session ends `rules-change`), or anything else, which stops the session. The last lot leaves no right to place its use at the payment's position, and the wallet does not take its node's word for whose use it was, so a session never counts the last lot itself: it ends `unverified` with that payment held at its worst case, and the wallet's history (Activity) gives its result. A lost race beyond the retries the terms allow (`maxAttempts - maxLots`) ends the session (`race-lost`), so with no retry the first one does. No outcome uses the position the wallet's node reports for a payment until the wallet proves it from a block both witnesses attested: each header down to the inclusion block hashes (Poseidon2) to the hash its child names, the block's body matches its header's extrinsics root exactly, and the payment's signed bytes are the extrinsic at that index. Node data that fails a check ends the session `unverified` for good, a node that does not answer ends it `unavailable`, and neither falls back to the node's word, so a misreported position cannot turn another buyer's settlement into a counted lot or admit another signature. Account nonces and balances, the best and finalized blocks and canonical hashes remain the node's claims, used only to stop or wait; the lot and spend caps still rest only on attested balances and on the fixed fee of each signed payment. A recorded inclusion that leaves the node's chain ends a running session. Neither a reorganization nor the service's reported status can add authority: when one contradicts what the session recorded (an inclusion that left the chain, or a final status in the wallet's history that differs from the recorded outcome), the payments it can affect are put in doubt for good. The verdict that admitted the next signature is kept and admission never reads the doubt; the doubted payments only leave the verified counts and show as unresolved, then settled once final in history, whose Activity entry gives their result, and their Qlyphs fees and tickets stay reserved until then. The stored ledger check refuses a record whose doubt and reorganized flag disagree or that reserved a payment after its retries were used up (only for a running record saved under the lost-race rule: an ended record never signs again, and wallets before the rule signed until maxAttempts, so ended records are not held to the retry count, and a running record without doubt flags, cut off under such a wallet, loads and is ended like any record no controller owns), and it checks the caps both with the doubt and as if nothing were in doubt.
+### Curve tokens
+
+Curve token trades (progressive-mint-v3) are signed only where the build compiles the witnesses'
+curve activation, which `rulesHash` binds to the witness policy; on mainnet it is the
+reviewed activation pinned in the protocol source (A = 312,600, with the move of listed lot tokens
+at C = 312,900, from wallet 0.10.0 and Keys 0.1.20). Where the curve starts at a height A on a ledger
+with history, the wallet judges each operation by the heights its signature's era can be included
+at: it refuses a legacy token creation or a progressive lot that could land from A (checked last on
+the era bytes of the payload it signs, so the last valid block is below A), signs a curve trade only
+when it lands from A, checks an inscription, a mint, a listing or a trading account that
+could land from A against the attested ledger and asset, refuses a transfer, mint or listing of an
+existing token that would add a holding past the holdings line (2,250) from the count the same view
+states, or when the view states no count, and under a pilot refuses a buy whose total
+intake the witnesses do not state rather than guess (apps/extension/README.md). Where the rules
+move listed lot tokens to the curve, it refuses a mint, send or listing of one that could land from
+its closing height (judged on the era bytes it signs too), checks every operation that could land
+from there against the move's status in the attested view (frozen, retired, a replacement not open,
+a symbol kept for a replacement), refuses rather than guess when a view from that height does not
+state it, and never signs a MIGRATE (tag 22), whoever asks. The
+review comes from both witnesses' attested **view** of the records the trade reads, at the best block
+of the wallet's node, as for a lot mint: the token, its pool and the claim obligation the pool names,
+the account's balance and sequence, the symbol a creation claims, the fee schedule state, the curve
+activation, the whole ledger's size (its records and weight, which each witness's engine counts
+over its own whole state) and the curve's count of owed obligations with the account's owed sells,
+which the settlement line measures. Each witness signs the view under a statement domain of its own
+(`Qlyphs/QPA1/view`), with the root of the whole state it read the view from. The witness policy
+compiled into the wallet approves each witness's exact code by a fingerprint that names its engine,
+one running the TypeScript reducer and the other the Python one, and the policy ceremony refuses a
+witness policy whose required witnesses run a single engine; a statement itself does not say which
+engine signed it, so this rests on that policy. The wallet requires both to sign the same view
+of the same state, at exactly the block it asked for, for its own challenge and request, within the
+compiled policy. A view's size depends on the trade, not on the size of the state: at most 64 KiB,
+and 128 KiB with every witness's statement, while a whole snapshot is refused past 16 MiB, so curve
+trading, lot mints, mint sessions and fee quotes no longer stop at 16 MiB. They are still bounded by
+what the witnesses and the service that prepares each operation can hold, since that grows with the
+state. On a network with curve tokens the ledger's admission lines bound the ledger at 90,007
+records and 51.8 MB, the settlement line bounds owed payouts, and the rules and the operator's budget
+bound the whole state at 232 MB; the view path is measured with the ledger at both lines (on a
+development machine under load, both witness engines served each view there in under 3 seconds) and
+at the proven bounds. There a view one block above the witnesses' finalized state took each engine
+about 1 to 4 seconds, but one 20 blocks above it, 16 of them full, took 6 to 10 seconds in the
+TypeScript engine and 7 to 14 in the Python one, which passed the 10 seconds a witness gives one
+computation in two runs of three, and on the development networks that carry curve tokens
+a wallet's best block stands about 100 blocks above the finalized state: at those bounds the
+witnesses refuse views at the best block, and the wallet signs no curve trade until the state is
+smaller. Each witness holds every client to a request budget of its own, splits what all clients
+together may ask evenly among the networks asking, and keeps a computation for its best block, so
+clients flooding it from a fixed set of networks cannot keep other wallets from their share of views.
+A flood that presents more new networks each second than a lane refills (thousands of IPv4
+addresses, or many IPv6 /48s, each asking once) drains that lane for every wallet, and no bound can
+serve every wallet in full whatever the number of networks asking. Without curve tokens no line
+applies: measured on a development machine (Apple M3 Pro) with states made of 100-signer native
+multisig creations, the largest record per byte, both witness engines served each view of a 700 MB
+state (99,988 records, next to the record capacity) in 2 to 6 seconds, within their 10-second bound
+for one computation. Such states can also outgrow what the service that prepares each operation
+holds. Past what the witnesses or the service can hold, the wallet gets no view and signs nothing; no
+balance or obligation changes.
+These figures are development evidence, not a guarantee for any host.
+The view must hold exactly the records asked
+for, in canonical form, with each pool within the invariants it decides alone; the review then reads
+a state that answers only those records, and any other read throws as a wallet defect instead of
+reading as an absent record. A view whose curve activation differs from the build's is refused. The
+call is built from the user's command and that view: the pool address is derived by the wallet from
+the compiled signers and the asset id (the pallet's own multisig derivation) and must equal the
+attested pool, so neither a site nor the service can redirect a buy's funding. When the compiled rules
+name a successor signer set, a pool that rotated to it lives at the address those signers derive for
+the same asset, and the wallet accepts that address and no other. The chain keeps, without refund,
+funding that reaches a pool while its rotation is live or that reaches its former address after it,
+so the wallet signs no buy while the attested pool is rotating and funds only the attested current
+address; a buy built under a successor set without the attested pool is refused. The call is built at
+the account's QLYP sequence in that view, and the service, which prepares the same call, must name
+that sequence too, at review and again right before signing: a creation prepared at another sequence
+would create another asset and fund another pool than the review shows (and be rejected with its fee
+kept and its first buy owed back), and a trade at another sequence is rejected on chain. The pool payment is
+exactly the amount the command signs, the 1 % fee included, so the review shows the whole cost. The
+wallet refuses a token that is not a curve token,
+a halted or complete curve, a minimum above the attested outcome, a slippage limit wider than 5 %
+of that outcome, a deadline outside the next few blocks or already reached, a
+first buy above the creator limit, and any claim but the creator's. On a network with curve
+tokens the ledger takes no new records once it is full (a record line and a weight line, the
+ledger's admission lines). On a ledger with history the record line is 42,000 records (45,000 on the curve's own chain), and
+the wallet measures against the line of the activation it signs for. With the ledger within 1 % of
+either line in the size the view carries,
+signed by both witnesses, the wallet also refuses a token creation, and a buy by an account that holds none of the token or has
+never signed a Qlyphs operation: a full ledger would refuse them, keeping a creation's fee and
+refunding a buy only later. It does the same, from a view, for a legacy token creation, an
+inscription and a mint by an account that holds none of the token or never signed, whose Qlyphs fee
+a full ledger would keep, and the service refuses to prepare them there from its own state. This is
+a courtesy to the user, not a protection: the ledger can still fill between the attested block and
+inclusion.
+
+Funding sent once the curve owes 20,000 payouts (its settlement line) is not refunded, by rule: it
+stays in the pool, owed to no one, and the protocol counts it as excluded funding, never as backing
+or fees. Nothing already owed is erased or reduced by the line. The wallet signs every curve trade
+with an era of 8 blocks born at the attested block, so it is included in one of the seven blocks after
+it or never, and a block holds at most 747 signed extrinsics (counting only the signature and key of
+ML-DSA-65, the smallest scheme the network accepts), each creating at most two obligations: before
+the protocol judges the trade, the curve can come to owe at most 10,456 more (5,228 extrinsics ahead
+of it). The wallet signs funding only while the view shows fewer than 8,048 owed, so at most 8,047 +
+10,456 = 18,503 are owed when its funding is judged: every refund it could cause is on the refunded
+side of the line. A signature is good only for the era of its review's block; once that era can no
+longer land, a new review checks the margin at a new block. Past the line it refuses a second sell
+before the first is paid, and a claim, which the protocol would refuse. Unlike the ledger's margin
+this one is a bound, not a courtesy: it holds whatever the traffic, as long as the counts both
+witnesses attest are right and every extrinsic is signed in a scheme they read (an extrinsic signed
+in another scheme stops both witnesses at its block) (PROGRESSIVE-MINT-V3.md 8.3). Other software
+sending funding past the
+line meets the rule. A refunded token creation's first buy comes from a pool of its own, no token
+existing there, and carries that refund's cost: 0.2 QTC less, nothing below 0.201 QTC, so the wallet
+signs a first buy of none or at least 0.201 QTC; the review of a creation says so.
+
+On a network with curve tokens the wallet prepares and signs no offer (no trading account, listing or
+purchase): a purchase verifies a whole finalized snapshot, which stops past 16 MiB, and such a
+network's state can pass it. A cancel stays, so a listing made with other software can be taken back.
+
+The 5 % cap is a signing policy, not a protocol rule (on chain a buy needs only `t >= minOut`,
+`t > 0`). It bounds a sandwich around the attested block only: whoever orders the user's trade
+after that block can buy just before it, sized so the user receives exactly the minimum, and sell
+just after. The user then loses up to the limit against the attested outcome, and the attacker's
+profit grows about linearly with it (a calibrated attack on a 30 QTC buy into a 9 QTC
+curve takes about 7 QTC at 20 %, 1.8 QTC at 5 %, 0.7 QTC at 2 %). A site asking for no minimum would
+hand over the whole difference. The cap is measured from the attested block while the trade lands
+one or two blocks later; a trade the price has moved past is rejected. A rejected sell keeps the
+tokens; a rejected buy's QTC stays in the pool as a refund owed to the user and paid later by the
+settlement, so a tight limit costs a network fee and a wait, not value. The review shows the limit and the price
+impact from attested state, and warns above the recommended 2 %. The signed minimum is always the
+one the site sent and the user reviewed.
+
+The cap does not bound a price move that lands before the attested block. A site chooses when it
+asks for a signature: it can have a partner's buy included first and only then call the provider.
+The wallet attests the state at the request, so the outcome, the price now, the price impact and the
+5 % floor are all measured from the moved price, and the limit can look tight while the user pays
+far more than the site showed. Against that the wallet shows the attested "You receive now" and
+"Price now" figures, which the user has to judge; it cannot tell a pumped price from a busy market
+at one attested height.
+
+What the wallet cannot check: a pool is federated custody, not a contract. The reducer decides what
+each pool owes, and two of its three signers authorize each payment; a sell's payout, a refund or a
+claim therefore arrives in a separate, later payment that the signers' availability can delay. The
+review says the payout is pending and its timing a target. Colluding pool signers could withhold or
+misdirect pool funds; that is outside what a wallet signature can prevent.
+
 Display-only reads never reach a review. Token logos come from the Qlyphs app (`platform` in
 `BUILD.json`, one of the dapp origins): the background fetches `/api/token-logo/<asset>` without
 credentials or redirects, keeps only a PNG, JPEG or WebP of at most 128 KB whose leading bytes match
@@ -139,9 +287,9 @@ do not make browser-store or update authentication post-quantum.
 Fee quotes are estimates tied to the runtime and review block, not a signed fee cap. The confirmation separates native network fee, non-refundable native charge, refundable native deposit and the Qlyphs fee. The Qlyphs fee is paid only to the fixed Qlyphs fee account defined in the shared protocol code; a call carrying any other fee amount or recipient is invalid under the protocol, and the wallet recomputes the fee itself and refuses to sign when the service quotes a different amount. Where the fee comes from depends on the operation:
 
 - **Mint, progressive lots and purchases.** The fee is a protocol constant rather than a configurable value: 0.01 QTC per mint, 0.1 to 0.5 QTC (v1) or 0.01 to 0.44 QTC (v2) per progressive lot by its number, 1% of the price on a purchase, rounded up.
-- **Create and inscribe (contract change in fees-1).** The fee is no longer a protocol constant. It comes from an attested, bounded, delayed on-chain rate, capped by a compiled wallet ceiling (`WALLET_MAX_RATE`, 25 USD per QTC: at most 1 QTC per DEPLOY or INSCRIBE). The rate is QLYP state, posted by a Qlyphs operator key within fixed bounds (5 to 5,000 USD per QTC), by at most ×5/4 per change and at least `delay` blocks before it applies; a sentinel or guardian key can cancel a pending rate or freeze the operator. The wallet reads the rate only from a tip attestation that both witnesses sign, prices the operation at that block, signs with an era born at that block (period 256, tip 0), and thereby never loses a fee to a rate change ([fee schedule, section 6](PROTOCOL-FEES.md#6-overlap-bound-and-no-fee-loss-guarantee)). The ceiling bounds what colluding witnesses or a compromised operator key can make this wallet pay.
+- **Create and inscribe (contract change in fees-1).** The fee is no longer a protocol constant. It comes from an attested, bounded, delayed on-chain rate, capped by a compiled wallet ceiling (`WALLET_MAX_RATE`, 25 USD per QTC: at most 1 QTC per DEPLOY or INSCRIBE). The rate is QLYP state, posted by a Qlyphs operator key within fixed bounds (5 to 5,000 USD per QTC), by at most ×5/4 per change and at least `delay` blocks before it applies; a sentinel or guardian key can cancel a pending rate or freeze the operator. The wallet reads the rate only from a tip view that both witnesses sign (the fee state, and the symbol a creation claims), prices the operation at that block, signs with an era born at that block (period 256, tip 0), and thereby never loses a fee to a rate change ([fee schedule, section 6](PROTOCOL-FEES.md#6-overlap-bound-and-no-fee-loss-guarantee)). The ceiling bounds what colluding witnesses or a compromised operator key can make this wallet pay.
 
-The wallet refuses to sign a create or inscribe when: no verified tip attestation is available ("Fees cannot be verified right now."); the symbol is one of the six blocked tickers `BTC ETH QLYPHS QTC USDC USDT` ("This ticker is reserved and cannot be deployed."); the symbol is taken at the attested block; the signer is the Qlyphs fee account or a current or pending fee role; the service's quoted fee differs from the local fee; the signing context is not born at the attested block, in number and hash; the fee is above the ceiling ("Fee above this wallet's limit; update the wallet."); the witnesses' rules fingerprint differs from the build's; the era is immortal or its period is not 256; the attested state has no fee schedule where the network has no legacy fees; or the network is mainnet before its reviewed fee schedule activation ("Qlyphs fees are not active on mainnet yet."). Every deploy shows that a competing deploy of the same symbol included first keeps the fee. A rejection whose fee was paid is shown as "Qlyphs fee kept".
+The wallet refuses to sign a create or inscribe when: no verified tip view is available ("Fees cannot be verified right now."); the symbol is one of the six blocked tickers `BTC ETH QLYPHS QTC USDC USDT` ("This ticker is reserved and cannot be deployed."); the symbol is taken at the attested block; the signer is the Qlyphs fee account or a current or pending fee role; the service's quoted fee differs from the local fee; the signing context is not born at the attested block, in number and hash; the fee is above the ceiling ("Fee above this wallet's limit; update the wallet."); the witnesses' rules fingerprint differs from the build's; the era is immortal or its period is not 256; the attested state has no fee schedule where the network has no legacy fees; or the network is mainnet before its reviewed fee schedule activation ("Qlyphs fees are not active on mainnet yet."). Every deploy shows that a competing deploy of the same symbol included first keeps the fee. A rejection whose fee was paid is shown as "Qlyphs fee kept".
 
 In a mint session, Qlyphs fees and native ticket charges are capped exactly (attested fees and a native charge pinned for the runtime); network fees are estimates, reserved at twice the service's estimate for a payment not yet in a block, and are not part of the cap.
 

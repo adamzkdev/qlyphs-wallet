@@ -4,6 +4,8 @@ import { hex, MAINNET, QLYPHS_FEE_ACCOUNT, requireThat, ZERO } from './codec.ts'
 import type { FeeAdminOp, Id, Operation } from './codec.ts';
 import { sha512 } from './sha512.ts';
 import { BLOCKED, TICKERS_DIGEST } from './tickers.ts';
+import { curveFixedFee } from './curve-v3.ts';
+import type { CurveV3Rules } from './curve-v3.ts';
 
 /** 0.001 QTC, the Quantus existential deposit: no fee is ever below it. */
 export const ED = 1_000_000_000n;
@@ -59,9 +61,13 @@ export const isRateDerived = (kind: Kind): boolean =>
   kind === 'deploy' ||
   kind === 'inscribe' ||
   kind === 'deployProgressive' ||
-  kind === 'deployProgressiveV2';
+  kind === 'deployProgressiveV2' ||
+  kind === 'deployCurve';
 const claimsSymbol = (op: Operation): op is Extract<Operation, { symbol: string }> =>
-  op.kind === 'deploy' || op.kind === 'deployProgressive' || op.kind === 'deployProgressiveV2';
+  op.kind === 'deploy' ||
+  op.kind === 'deployProgressive' ||
+  op.kind === 'deployProgressiveV2' ||
+  op.kind === 'deployCurve';
 
 /** Why `r` is not an acceptable rate, or null when it is: within bounds and at most 3 significant
  * digits, so that every fee is an exact integer in any language. */
@@ -97,6 +103,12 @@ export const fee = (op: Operation, rate: bigint): bigint => feeAt(centsFor(op), 
 export function legacyFee(kind: Kind): bigint {
   requireThat(isRateDerived(kind), 'the mint fee is not rate-derived');
   return kind === 'inscribe' ? LEGACY_INSCRIBE_FEE : LEGACY_DEPLOY_FEE;
+}
+/** The fee wherever no schedule applies, at `height`: the curve network's fixed fees once they
+ * are active there (curve-v3.ts CurveV3Rules.fees), the legacy fees otherwise. */
+export function legacyFeeAt(kind: Kind, curve: CurveV3Rules | undefined, height: number): bigint {
+  requireThat(isRateDerived(kind), 'the mint fee is not rate-derived');
+  return curveFixedFee(curve, kind === 'inscribe' ? 'inscribe' : 'deploy', height) ?? legacyFee(kind);
 }
 
 export interface FeeReset {

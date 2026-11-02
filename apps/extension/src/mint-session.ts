@@ -15,7 +15,7 @@ import type {
 } from '../../../packages/provider/src/mint-session.ts';
 import type { SigningContext } from '../../../packages/native/src/network.ts';
 import { MAX_TIP } from '../../../packages/native/src/tip.ts';
-import type { AttestedAsset } from '../../native/web/pq-guard.ts';
+import type { SessionAsset as AttestedAsset } from './lot-closure.ts';
 import type * as ChainModule from './mint-session-chain.ts';
 import type { Account, Block, ChainReads, Payment, Position } from './mint-session-chain.ts';
 import type { MintSessionView } from './mint-session-view.ts';
@@ -114,7 +114,8 @@ export type WalletEndReason =
   | 'unverified'
   | 'insufficient-funds'
   | 'unavailable'
-  | 'capacity';
+  | 'capacity'
+  | 'rules-change';
 
 export type AttemptStatus =
   /** Counted and reserved; no signature exists. */
@@ -131,6 +132,9 @@ export type AttemptStatus =
   | 'lost-race'
   | 'failed'
   | 'anomaly'
+  /** Paid after v2 minting closed: no lot was minted, and the chain records the lot price as owed
+   * back to this account. */
+  | 'owed-back'
   /** Never released. */
   | 'cancelled'
   /** Never included: birth block left the finalized chain, era ended, or nonce used by another
@@ -213,6 +217,9 @@ export interface MintSessionRecord {
    * history finalized a payment otherwise than the record says. */
   reorganized: boolean;
   attempts: MintAttempt[];
+  /** Present (true) only on a record that ended `rules-change` because v2 minting closed for its
+   * token, so that a record read back from storage still says so. Older records never carry it. */
+  lotsClosed?: true;
 }
 
 /** The history entry a signed attempt adds: the wallet's generic transaction record plus the
@@ -307,6 +314,9 @@ export interface SessionDeps {
   inspect(bytes: Uint8Array): SignedFacts;
   /** Era bytes of a payment born at `height`. */
   era(height: number): string;
+  /** Whether a payment born at `height` lands, whatever its block, before the network's rules
+   * change (curve-start.ts lotLandsBefore). Absent: they do not change. */
+  lotLandsBefore?(height: number): boolean;
   /** Exactly one transport call; never raced or retried. `tipped`: the service relays tip 0 only,
    * so a tipped payment goes to the node. */
   submit(
@@ -330,7 +340,7 @@ export interface SessionDeps {
 }
 
 /** A classification verdict; `unverified` leaves the attempt included. */
-export type Outcome = 'minted' | 'lost-race' | 'failed' | 'anomaly' | 'unverified';
+export type Outcome = 'minted' | 'lost-race' | 'failed' | 'anomaly' | 'owed-back' | 'unverified';
 /** What a classification gives when the witnesses no longer attest a block its verdict needs. */
 const OUT_OF_REACH = 'out-of-reach';
 /** The text of `UNPROVEN` in proof/inclusion.ts: node data that failed a proof. */
@@ -352,6 +362,7 @@ const WITH_INCLUSION: readonly AttemptStatus[] = [
   'lost-race',
   'failed',
   'anomaly',
+  'owed-back',
 ];
 const FINAL_JOURNAL: readonly string[] = ['finalized', 'expired', 'cancelled-before-broadcast'];
 /** Final history statuses of a payment that never ran: no block of the finalized chain holds it. */
@@ -366,6 +377,7 @@ const STATUSES: readonly AttemptStatus[] = [
   'lost-race',
   'failed',
   'anomaly',
+  'owed-back',
   'cancelled',
   'dead',
   'expired',
@@ -399,6 +411,7 @@ const REASONS: readonly WalletEndReason[] = [
   'insufficient-funds',
   'unavailable',
   'capacity',
+  'rules-change',
 ];
 
 export const isUnresolved = (a: MintAttempt): boolean => UNRESOLVED.includes(a.status);
@@ -484,6 +497,7 @@ export function toSnapshotEnd(reason: WalletEndReason): MintSessionEnd {
     case 'account-activity':
       return 'unverified';
     case 'capacity':
+    case 'rules-change':
       return 'unavailable';
     default:
       return reason;
@@ -495,11 +509,21 @@ export function toSnapshotEnd(reason: WalletEndReason): MintSessionEnd {
 const charge = (rec: MintSessionRecord, a: MintAttempt): bigint =>
   BigInt(a.fee) + BigInt(rec.ticket);
 
-/** Qlyphs fees and native tickets of the payments classified as debited: verified lots, and the
- * impossible "right used without a lot". A payment in doubt is not verified. */
+/** What the wallet window says about v2 minting having closed for the session's token: the lot
+ * price of every verified payment the chain records as owed back, once the session saw the closure
+ * (`seen`), the stored record says it ended on the closure, or such a payment exists; else null. */
+export function lotsClosed(rec: MintSessionRecord, seen: boolean): { owed: string } | null {
+  const owed = rec.attempts.filter((a) => !a.doubt && a.status === 'owed-back');
+  if (!seen && rec.lotsClosed !== true && owed.length === 0) return null;
+  return { owed: String(owed.reduce((sum, a) => sum + BigInt(a.fee), 0n)) };
+}
+
+/** Qlyphs fees and native tickets of the payments classified as debited: verified lots, the
+ * impossible "right used without a lot", and a lot paid after v2 minting closed (its price is owed
+ * back, but until it is repaid it was spent). A payment in doubt is not verified. */
 export function protocolSpent(rec: MintSessionRecord): bigint {
   return rec.attempts
-    .filter((a) => !a.doubt && (a.status === 'minted' || a.status === 'anomaly'))
+    .filter((a) => !a.doubt && (a.status === 'minted' || a.status === 'anomaly' || a.status === 'owed-back'))
     .reduce((sum, a) => sum + charge(rec, a), 0n);
 }
 
@@ -565,7 +589,8 @@ export function networkEstimate(
  * verdict it doubts. */
 function publicStatus(a: MintAttempt, final: (hash: string) => boolean): MintAttemptStatus {
   if (a.doubt) return a.hash !== null && final(a.hash) ? 'settled' : 'unresolved';
-  return a.status === 'anomaly' ? 'failed' : (a.status as MintAttemptStatus);
+  // The public statuses predate the closure: a lot paid after it minted nothing, as a failure.
+  return a.status === 'anomaly' || a.status === 'owed-back' ? 'failed' : (a.status as MintAttemptStatus);
 }
 
 /** The public view of an attempt; null before it has a hash. */
@@ -681,6 +706,16 @@ export function classifyExact(
     // Our payment used the right without minting: the case the settlement excludes.
     if (d === 0n && x.minted === minted) return 'anomaly';
     return 'unverified';
+  }
+  if (right === null && x.closed) {
+    // v2 minting closed: the token's last right ended without minting, and no other comes.
+    if (d !== 0n || x.minted !== minted) return 'unverified';
+    const at = x.closed.at;
+    // Our payment used it: an exact purchase, whose price the chain records as owed back to us.
+    if (samePlace(at, pos)) return x.closed.owed === BigInt(p.fee) ? 'owed-back' : 'unverified';
+    // Another use ended it between our birth block and our payment, which then found no right.
+    const before = at.height < pos.height || (at.height === pos.height && at.index < pos.index);
+    return p.birth.height < at.height && before ? 'lost-race' : 'unverified';
   }
   if (right === null) {
     if (x.minted !== x.cap) return 'unverified';
@@ -850,8 +885,10 @@ export class MintSessionController {
   private finalized: number | null = null;
   private seenAt = 0;
   private nextLot: number | null = null;
-  /** An attested view showed no next lot: every lot of the token is minted. */
+  /** An attested view showed no next lot: every lot of the token is minted, or v2 minting closed. */
   private soldOut = false;
+  /** An attested view showed that v2 minting closed for this token. */
+  private closed = false;
   /** An inclusion classified `unverified`: the same attested blocks would give the same verdict. */
   private unverifiedAt: Position | null = null;
   /** Node data failed a proof: nothing the node shows later is classified. */
@@ -924,6 +961,7 @@ export class MintSessionController {
         this.head !== null && this.finalized !== null
           ? { head: this.head, finalized: this.finalized, at: this.seenAt }
           : null,
+      lotsClosed: lotsClosed(rec, this.closed),
     };
   }
 
@@ -1200,6 +1238,7 @@ export class MintSessionController {
     this.sawHead(B.height);
     this.nextLot = view.next ? Number(view.next.lot) : null;
     if (view.next === null) this.soldOut = true;
+    if (view.closed) this.closed = true;
     // P5: the chaining proof at B, whatever the previous attempt's status.
     let acct: Account | null = null;
     const included = inclusions(rec);
@@ -1218,7 +1257,7 @@ export class MintSessionController {
     const minted = count(rec, 'minted');
     if (minted >= terms.maxLots) return 'completed';
     const next = view.next;
-    if (next === null) return 'sold-out';
+    if (next === null) return this.closed ? 'rules-change' : 'sold-out';
     if (racesExhausted(rec)) return 'race-lost';
     if (rec.used >= terms.maxAttempts) return 'attempt-limit';
     if (this.deps.now() >= rec.deadline - MIN_ATTEMPT_MS) return this.deadlineReason();
@@ -1226,6 +1265,8 @@ export class MintSessionController {
     if (!admit) return this.limit();
     // P8: admission at B. M and H keep the caps independent of the node (lemma S).
     if (prev && !(B.height > prev.birth.height)) return this.reorg();
+    // No payment that could land once the rules change, whatever the rule for lots is then.
+    if (this.deps.lotLandsBefore && !this.deps.lotLandsBefore(B.height)) return 'rules-change';
     const first = rec.attempts[0];
     if (first && view.held !== BigInt(first.held) + L * BigInt(minted)) return 'unverified';
     if (
@@ -1370,6 +1411,10 @@ export class MintSessionController {
     const now = this.deps.now();
     if (lost11) return this.cancel(attempt, lost11);
     if (!(now < quote.expiresAt)) return this.cancel(attempt, 'unavailable');
+    // The era about to be signed is born at the quote's block (quoteMatches): its whole window must
+    // still end before the network's rules change. P12 then checks the era the signature carries.
+    if (this.deps.lotLandsBefore && !this.deps.lotLandsBefore(quote.context.blockNumber))
+      return this.cancel(attempt, 'rules-change');
     let bytes: Uint8Array;
     try {
       bytes = sign(quote.callHex, { ...quote.context, tip: String(sessionTip(rec)) });
@@ -1459,11 +1504,12 @@ export class MintSessionController {
     return reason;
   }
 
-  /** Why nothing is left to do, in P7's order: completion, a token an attested view showed sold
-   * out, lost races beyond the retries, the signature cap, then time. */
+  /** Why nothing is left to do, in P7's order: completion, v2 minting closed, a token an attested
+   * view showed sold out, lost races beyond the retries, the signature cap, then time. */
   private limit(): WalletEndReason {
     const rec = this.record;
     if (count(rec, 'minted') >= rec.terms.maxLots) return 'completed';
+    if (this.closed) return 'rules-change';
     if (this.soldOut) return 'sold-out';
     if (racesExhausted(rec)) return 'race-lost';
     if (rec.used >= rec.terms.maxAttempts) return 'attempt-limit';
@@ -1525,6 +1571,7 @@ export class MintSessionController {
     if (!view && !(await proven(x.block))) return 'unverified';
     // On the tip's chain, which this block is on, a token sold out stays sold out.
     if (x.next === null) this.soldOut = true;
+    if (x.closed) this.closed = true;
     const outcome = classifyExact(p, x, L);
     if (outcome !== NEEDS_PARENT) return outcome;
     // The parent both witnesses signed for X, never a header from the node.
@@ -1550,6 +1597,8 @@ export class MintSessionController {
     }
     p.status = outcome;
     await this.write();
+    // A lot paid after v2 minting closed: no lot follows it, whatever the session's terms.
+    if (outcome === 'owed-back') return 'rules-change';
     return outcome === 'failed' || outcome === 'anomaly' ? outcome : null;
   }
 
@@ -1595,6 +1644,7 @@ export class MintSessionController {
     rec.state = 'ended';
     rec.reason = reason;
     rec.endedAt = this.deps.now();
+    if (reason === 'rules-change' && this.closed) rec.lotsClosed = true;
     if (this.stopWith === null) this.stopWith = reason;
     this.stopper.abort();
     this.paused = false;
@@ -1834,9 +1884,13 @@ function checkRecord(
   transactions: readonly JournalLine[],
   raceRule: boolean,
 ): void {
-  // A record without a tip predates tips or has none: the key is present only above zero.
-  const tipped = typeof v === 'object' && v !== null && Object.hasOwn(v, 'tip');
-  const r = exact(v, tipped ? [...RECORD_KEYS, 'tip'] : RECORD_KEYS);
+  // A record without a tip predates tips or has none: the key is present only above zero. Likewise
+  // `lotsClosed`, present only on a record that ended because v2 minting closed.
+  const has = (key: string) => typeof v === 'object' && v !== null && Object.hasOwn(v, key);
+  const tipped = has('tip');
+  const closed = has('lotsClosed');
+  const r = exact(v, [...RECORD_KEYS, ...(tipped ? ['tip'] : []), ...(closed ? ['lotsClosed'] : [])]);
+  if (closed) check(r.lotsClosed === true && r.state === 'ended' && r.reason === 'rules-change');
   if (tipped) check(isDecimal(r.tip) && BigInt(r.tip as string) > 0n && BigInt(r.tip as string) <= MAX_TIP);
   check(typeof r.id === 'string' && UUID.test(r.id));
   check(isOrigin(r.origin));
@@ -2013,9 +2067,10 @@ function contradicts(a: MintAttempt, line: JournalLine): boolean {
   if (at === null || a.status === 'settled') return false;
   if (!ran) return true;
   if (Number.isSafeInteger(line.height) && line.height !== at.height) return true;
-  // A lot is a native success the protocol accepted; a right used without a lot, a native success
-  // it rejected; a lost race or another failure, a native failure.
-  const success = a.status === 'minted' || a.status === 'anomaly';
+  // A lot is a native success the protocol accepted; a right used without a lot, or a lot paid
+  // after v2 minting closed, a native success it rejected; a lost race or another failure, a native
+  // failure.
+  const success = a.status === 'minted' || a.status === 'anomaly' || a.status === 'owed-back';
   if (typeof line.nativeSuccess === 'boolean' && line.nativeSuccess !== success) return true;
   const accepted = line.verdict === 'accepted';
   return typeof line.verdict === 'string' && accepted !== (a.status === 'minted');

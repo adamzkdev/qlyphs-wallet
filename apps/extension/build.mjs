@@ -74,7 +74,7 @@ if (testnetNamed.length && testnetNamed.length !== TESTNET_ENV.length)
     `A testnet names all its endpoints; missing ${TESTNET_ENV.filter((name) => !testnetNamed.includes(name)).join(', ')}`,
   );
 const testnet = testnetNamed.length > 0;
-// The store build: mainnet plus the public test network (hidden until the user shows test networks),
+// The store build: mainnet plus the public test network (switched from the header's network pill),
 // under the store identity. It carries each network's own witness policy.
 const store = process.env.QLYPHS_EXTENSION_STORE === '1';
 if (store && !(switchable && testnet))
@@ -111,8 +111,14 @@ const developmentRules = mainnet
       process.env.NATIVE_PROGRESSIVE_FROM,
       process.env.NATIVE_PROGRESSIVE_V2_FROM,
       process.env.NATIVE_FEE_SCHEDULE,
+      process.env.NATIVE_CURVE_V3,
     );
 const feeRules = developmentRules?.feeSchedule ?? null;
+// The curve activation the witnesses run, compiled in (QLYPHS_CURVE_RULES) like the fee schedule:
+// the wallet derives every pool address from it. Mainnet has none.
+if (mainnet && process.env.NATIVE_CURVE_V3)
+  throw Error('Mainnet has no progressive-mint-v3 activation; unset NATIVE_CURVE_V3');
+const curveRules = developmentRules?.curveV3 ?? null;
 const pqPolicyBytes = process.env.NATIVE_PQ_POLICY_FILE
   ? await readFile(process.env.NATIVE_PQ_POLICY_FILE)
   : null;
@@ -369,6 +375,7 @@ for (const target of ['chrome', 'firefox']) {
       QLYPHS_PQ_POLICY: JSON.stringify(pqPolicy),
       QLYPHS_PQ_POLICIES: JSON.stringify(pqPolicies),
       QLYPHS_FEE_RULES: JSON.stringify(feeRules),
+      QLYPHS_CURVE_RULES: JSON.stringify(curveRules),
       QLYPHS_NETWORK_PROFILE: JSON.stringify(profile),
       QLYPHS_NETWORKS: JSON.stringify(networks),
       QLYPHS_CUSTOM_ENDPOINTS: JSON.stringify(customEndpoints),

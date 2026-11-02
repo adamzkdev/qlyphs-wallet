@@ -8,12 +8,20 @@ import { MAINNET } from '../../../packages/native/src/protocol.ts';
 import type { ProgressiveLot, Ticket } from '../../../packages/native/src/protocol.ts';
 import { checkManifest, finalHeight, finalityDepth } from '../../native/src/network.ts';
 import { PROFILE, WRONG_NETWORK_ERROR } from './profile.ts';
-import { decode, fromHex, hex, parseCall, requireThat } from '../../../packages/native/src/codec.ts';
+import { assetId as assetOf, decode, fromHex, hex, parseCall, requireThat } from '../../../packages/native/src/codec.ts';
 import { isRateDerived } from '../../../packages/native/src/fee-schedule.ts';
+import { CURVE_ERA_PERIOD } from '../../../packages/native/src/curve-v3.ts';
+import { isOfferCommand, OFFERS_OFF_ERROR, offersOff } from './curve-network.ts';
+import { checkCurveStart, CURVE_TOKEN_OFFER, curveOnHistory, fromACheckNeeded, holdingsCheckCovers, REVIEW_BEFORE_CHANGE } from './curve-start.ts';
+import type { FromACheck } from './curve-start.ts';
+import { checkClosingWindow, migrationRulesFor, moveCheckNeeded } from './migration-checks.ts';
+import type { MoveCheck } from './migration-checks.ts';
 import { NO_TIP_ERROR, parseTip } from '../../../packages/native/src/tip.ts';
 import { parseSignedExtrinsic } from '../../../packages/chain/src/codec/extrinsic.ts';
 import { buildCall, parseCommand, json } from '../../native/src/commands.ts';
 import type { Command } from '../../native/src/commands.ts';
+import { CURVE_OFF_ERROR, CURVE_SEQUENCE_ERROR, curveRulesFor, isCurveCommand } from './curve.ts';
+import type { CurveReview } from './curve.ts';
 import type { Manifest, SigningContext } from '../../native/src/network.ts';
 export type { Manifest, SigningContext };
 export interface Status {ready:boolean;network:string;protocol:string;mainnetEnabled:boolean;manifest:Manifest;
@@ -32,9 +40,12 @@ export interface ProgressiveReview {lot:string;lots:'1000';amount:string;fee:str
  * node's pool; `lowSupply`, a mint near the cap. */
 export interface ReviewNotice {pooled?:true;lowSupply?:true}
 /** `fees` prices a rate-derived operation (create or inscribe) and is bound by the digest. `tip` is
- * the priority tip the user chose, in planck, present only when above zero. */
+ * the priority tip the user chose, in planck, present only when above zero. `fromA`, present only
+ * when the operation could land once a curve starts on this ledger, is the attested check it passed
+ * (curve-start.ts checkFromA). `moved`, present only when the operation could land once lot tokens
+ * start moving to the curve, is the attested move check it passed (migration-checks.ts checkMove). */
 export interface Review {intent:Prepared;command:Record<string,unknown>;ticket?:Ticket;asset?:Asset;progressive?:ProgressiveReview;
-  fees?:FeeQuote;tip?:string;notice?:ReviewNotice;digest:string}
+  fees?:FeeQuote;curve?:CurveReview;tip?:string;fromA?:FromACheck;moved?:MoveCheck;notice?:ReviewNotice;digest:string}
 /** Attested terms of the next lot (pq-guard's attestedLot), passed in by the background. `block` is
  * the best block both witnesses attested; the mint is signed with an era born exactly there. */
 export interface AttestedTerms {lot:ProgressiveLot;symbol:string;decimals:number;cap:bigint;minted:bigint;creator:string;block:{height:number;hash:string}}
@@ -144,18 +155,34 @@ export async function ticket(key:string,owner:string,buy:boolean,head:number):Pr
 export async function digestOf(value:unknown):Promise<string> {
   return hex(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(json(value)))));
 }
+/** The pool a curve buy funds, from its review of attested state (curve.ts reviewCurve), which refused
+ * a pool in rotation. buildCall checks the address against the rules again. */
+const fundedPool=(command:Command,curve?:CurveReview)=>command.kind==='buyCurve'&&curve?{address:curve.pool,live:true}:undefined;
+/** The curve activation this build signs for, or a refusal: a curve call is never built without it. */
+function curveRules(){const r=curveRulesFor(PROFILE.network);requireThat(r,CURVE_OFF_ERROR);return r!;}
 /** `quote` is required for a rate-derived operation: the wallet's own price (fees.ts quoteFees).
  * `tip` is a priority tip in planck: any operation but a rate-derived one, whose price is attested
- * at one block, may carry one. */
-export async function prepare(pinned:Manifest,owner:string,input:unknown,attested?:AttestedTerms,quote?:FeeQuote,tip='0'):Promise<Review> {
-  const s=await network(pinned), command=parseCommand(input);
+ * at one block, may carry one; a curve trade carries none.
+ * `curve` is required for a curve trade: its review from attested state (curve.ts reviewCurve).
+ * `fromA` is required for an operation that could land once a curve starts on this ledger and that
+ * the chain then judges against its admission lines (curve-start.ts checkFromA).
+ * `moved` is required for an operation that could land once lot tokens start moving to the curve and
+ * that names an asset or symbol the move concerns (migration-checks.ts checkMove). */
+export async function prepare(pinned:Manifest,owner:string,input:unknown,attested?:AttestedTerms,quote?:FeeQuote,tip='0',curve?:CurveReview,fromA?:FromACheck,moved?:MoveCheck):Promise<Review> {
+  const s=await network(pinned), command=parseCommand(input), activation=curveRulesFor(PROFILE.network);
+  requireThat(!isOfferCommand(command)||!offersOff(activation),OFFERS_OFF_ERROR);
+  const curved=isCurveCommand(command);
+  requireThat(!curved||curve,'Curve trades are reviewed from attested state');
+  // A curve deploy is priced and reviewed at one attested block.
+  if(curved&&quote?.block)requireThat(quote.block.height===curve!.block.height&&quote.block.hash===curve!.block.hash,'Prepared at another block than the attested one');
   parseTip(tip);
   const rated=isRateDerived(command.kind);
-  requireThat(tip==='0'||!rated,NO_TIP_ERROR);
+  // A curve trade's price moves with every trade before it: a tip to jump the queue is never signed.
+  requireThat(tip==='0'||(!rated&&!curved),NO_TIP_ERROR);
   requireThat(!rated||quote,FEES_UNVERIFIED_ERROR);
   const basis=rated?quoteBasis(quote!):undefined;
   // The block the fee was priced at, or the lot attested at: the era is born exactly there.
-  const block=command.kind==='mintProgressive'?attested?.block:rated?quote!.block??undefined:undefined;
+  const block=command.kind==='mintProgressive'?attested?.block:curved?curve!.block:rated?quote!.block??undefined:undefined;
   // A progressive mint is built only from the attested next lot, never from the service's view.
   const lot=command.kind==='mintProgressive'?attested?.lot:undefined;
   if(command.kind==='mintProgressive')requireThat(lot && lot.asset===command.asset && lot.lot===BigInt(command.lot),
@@ -176,9 +203,18 @@ export async function prepare(pinned:Manifest,owner:string,input:unknown,atteste
   // from before the request, so a skewed clock neither refuses a fresh intent nor outlives it.
   intent.expiresAt=askedAt+life;
   decimal(intent.sequence);
-  const bytes=buildCall(pinned.genesis,owner,BigInt(intent.sequence),command,t,lot,basis);
+  // A curve call is built at the sequence its review was attested at, never at one the service names:
+  // a deploy at another would create another asset and fund another pool than the review shows, and a
+  // trade at another is rejected on chain.
+  if(curved)requireThat(BigInt(intent.sequence)===BigInt(curve!.sequence)
+    &&(command.kind!=='deployCurve'||assetOf(owner,BigInt(intent.sequence))===curve!.asset),CURVE_SEQUENCE_ERROR);
+  const bytes=buildCall(pinned.genesis,owner,BigInt(intent.sequence),command,t,lot,basis,curved?curveRules():undefined,fundedPool(command,curve));
   requireThat(hex(bytes)===intent.callHex,'Prepared call differs from requested action');
-  validateContext(intent.context,pinned.genesis);
+  validateContext(intent.context,pinned.genesis,curved);
+  // Judged at the block the era is born at, which bounds where the operation can land.
+  checkCurveStart(command,activation,intent.context.blockNumber,intent.context.period);
+  requireThat(!fromACheckNeeded(command,activation,intent.context.blockNumber)||fromA,REVIEW_BEFORE_CHANGE);
+  checkMoveWindow(command,intent.context,fromA,moved);
   if(block)requireThat(intent.context.blockNumber===block.height
     &&intent.context.blockHash===block.hash,'Prepared at another block than the attested one');
   for (const k of ['networkFee','nativeFee','deposit','platformFee','existentialDeposit'] as const)decimal(intent.costs[k]);
@@ -188,13 +224,20 @@ export async function prepare(pinned:Manifest,owner:string,input:unknown,atteste
   checkQlyphsFee(command,t,intent.costs.platformFee,basis);
   if (nativeOutlay(command,t)!==undefined)
     checkPayerBalance(await api<NativeBalance>('/api/balance?owner='+owner),{...intent.costs,tip},command,t,basis);
-  const assetId=command.kind==='mint'||command.kind==='transfer'||command.kind==='mintProgressive'?command.asset:command.kind==='sell'?command.offer.asset:t?.offer.asset;
+  const assetId=command.kind==='mint'||command.kind==='transfer'||command.kind==='mintProgressive'?command.asset
+    :command.kind==='buyCurve'||command.kind==='sellCurve'||command.kind==='claimCurve'?command.asset:command.kind==='sell'?command.offer.asset:t?.offer.asset;
+  // A curve token is described from attested state too, never from the service's asset view.
   const asset:Asset|undefined=command.kind==='mintProgressive'&&attested
     ?{id:command.asset,creator:attested.creator,available:'0',definition:{symbol:attested.symbol,decimals:attested.decimals,
       cap:String(attested.cap),limit:String(attested.lot.amount),policy:attested.lot.profile==='progressive-1000-v2'?'progressive-v2':'progressive'}}
+    :curved&&command.kind!=='deployCurve'
+    ?{id:curve!.asset,creator:curve!.creator,available:'0',definition:{symbol:curve!.symbol,decimals:6,cap:'1000000000000000',limit:'0',policy:'curve-v3'}}
     :assetId?await api<Asset>('/api/asset?id='+encodeURIComponent(assetId)):undefined;
   // The indexer's asset view decides nothing here, but a legacy mint of a progressive asset is refused.
   if(command.kind==='mint')requireThat(asset?.definition.policy!=='progressive'&&asset?.definition.policy!=='progressive-v2','This token mints one lot at a time; use its lot mint');
+  // The attested check decides; the service's view of a curve token can only refuse a listing too.
+  if(command.kind==='sell'&&curveOnHistory(activation)&&activation.curveOffers===false)
+    requireThat(asset?.definition.policy!=='curve-v3',CURVE_TOKEN_OFFER);
   if(asset)requireThat(asset.id===assetId && Number.isInteger(asset.definition.decimals)
     && asset.definition.decimals>=0 && asset.definition.decimals<=18,'Invalid asset definition');
   // A Quark moves only as a whole (amount 1); the review shows it through the safe renderer.
@@ -207,13 +250,15 @@ export async function prepare(pinned:Manifest,owner:string,input:unknown,atteste
     asset.qlyph={number:q.number,contentType:q.contentType,size:q.size,content:q.content};
   }
   const notice:ReviewNotice={};
-  if((command.kind==='deploy'||command.kind==='deployProgressive'||command.kind==='deployProgressiveV2')
+  if((command.kind==='deploy'||command.kind==='deployProgressive'||command.kind==='deployProgressiveV2'||command.kind==='deployCurve')
     &&await pendingDeploy(pinned.genesis,command.symbol))notice.pooled=true;
   if(command.kind==='mint'&&asset&&lowSupply(asset))notice.lowSupply=true;
   const progressive:ProgressiveReview|undefined=lot&&attested?{lot:String(lot.lot),lots:'1000',amount:String(lot.amount),
     fee:String(lot.fee),mintedAfter:String(attested.minted+lot.amount),anchor:{...lot.anchor},block:{...attested.block}}:undefined;
   const value={intent,command:JSON.parse(json(command)) as Record<string,unknown>,...(t?{ticket:t}:{}),...(asset?{asset}:{}),
-    ...(progressive?{progressive}:{}),...(rated?{fees:{...quote!}}:{}),...(tip!=='0'?{tip}:{}),
+    ...(progressive?{progressive}:{}),...(rated?{fees:{...quote!}}:{}),...(curved?{curve:{...curve!}}:{}),...(tip!=='0'?{tip}:{}),
+    ...(fromA?{fromA:{block:{...fromA.block},records:fromA.records,weight:fromA.weight}}:{}),
+    ...(moved?{moved:{block:{...moved.block},...(moved.invalid?{invalid:moved.invalid}:{})}}:{}),
     ...(Object.keys(notice).length?{notice}:{})};
   return {...value,digest:await digestOf(value)};
 }
@@ -237,8 +282,8 @@ export async function pendingDeploy(genesis:string,symbol:string):Promise<boolea
       const call=parseCall(parseSignedExtrinsic(x).call);
       const remark=call.kind==='batch'?call.calls[0]:undefined;
       if(remark?.kind!=='remark'||!remark.event)return false;
-      const {genesis:g,op}=decode(fromHex(remark.payload),{progressive:true,progressiveV2:true});
-      return g===genesis&&(op.kind==='deploy'||op.kind==='deployProgressive'||op.kind==='deployProgressiveV2')&&op.symbol===symbol;
+      const {genesis:g,op}=decode(fromHex(remark.payload),{progressive:true,progressiveV2:true,curve:true});
+      return g===genesis&&(op.kind==='deploy'||op.kind==='deployProgressive'||op.kind==='deployProgressiveV2'||op.kind==='deployCurve')&&op.symbol===symbol;
     } catch {return false;}
   });
 }
@@ -261,20 +306,43 @@ export async function submitToNode(raw:string,hash:string):Promise<{hash:string;
   requireThat(typeof returned==='string'&&returned.toLowerCase()===hash,'RPC unavailable or invalid response');
   return {hash,status:'submitted'};
 }
-export function validateContext(c:SigningContext,genesis:string):void {
-  requireThat(c.genesisHash===genesis && c.specVersion===PROFILE.runtime.specVersion && c.transactionVersion===PROFILE.runtime.transactionVersion && c.period===256
+/** The signing context the wallet accepts from the service: this network and runtime, tip 0, and a
+ * mortal era of 256 blocks, or of CURVE_ERA_PERIOD for a curve trade, which then lands within its
+ * deadline window or never. */
+export function validateContext(c:SigningContext,genesis:string,curved=false):void {
+  requireThat(c.genesisHash===genesis && c.specVersion===PROFILE.runtime.specVersion && c.transactionVersion===PROFILE.runtime.transactionVersion && c.period===(curved?CURVE_ERA_PERIOD:256)
     && c.tip==='0' && Number.isSafeInteger(c.nonce) && c.nonce>=0 && c.nonce<=0xffffffff
     && Number.isSafeInteger(c.blockNumber) && c.blockNumber>=0,'Unexpected signing context');
   fromHex(c.blockHash,32);
 }
+/** Judged at the block the era is born at, against the token move this build signs for: a mint, send
+ * or listing of a listed lot token only when it lands before C, an operation the move concerns only
+ * with its attested check, and a holdings check read from C only for an era born where it holds. */
+function checkMoveWindow(command:Command,context:SigningContext,fromA?:FromACheck,moved?:MoveCheck):void {
+  const migration=migrationRulesFor(PROFILE.network);
+  checkClosingWindow(command,migration,context.blockNumber,context.period,moved);
+  requireThat(!moveCheckNeeded(command,migration,context.blockNumber)||moved,REVIEW_BEFORE_CHANGE);
+  requireThat(holdingsCheckCovers(command,migration,fromA,context.blockNumber),REVIEW_BEFORE_CHANGE);
+}
 export async function recheck(review:Review,pinned:Manifest,address:string):Promise<void> {
   requireThat(Date.now()<review.intent.expiresAt,'Review expired; start again');
   const s=await network(pinned),i=review.intent, command=parseCommand(review.command), tip=review.tip??'0';
-  validateContext(i.context,pinned.genesis);
+  const activation=curveRulesFor(PROFILE.network);
+  requireThat(!isOfferCommand(command)||!offersOff(activation),OFFERS_OFF_ERROR);
+  validateContext(i.context,pinned.genesis,isCurveCommand(command));
+  checkCurveStart(command,activation,i.context.blockNumber,i.context.period);
+  requireThat(!fromACheckNeeded(command,activation,i.context.blockNumber)||review.fromA,REVIEW_BEFORE_CHANGE);
+  checkMoveWindow(command,i.context,review.fromA,review.moved);
   parseTip(tip);
-  requireThat(tip==='0'||!isRateDerived(command.kind),NO_TIP_ERROR);
+  requireThat(tip==='0'||(!isRateDerived(command.kind)&&!isCurveCommand(command)),NO_TIP_ERROR);
   requireThat(await rpc<string>('chain_getBlockHash',[i.context.blockNumber])===i.context.blockHash,'Review block was reorganized');
   requireThat(s.head-i.context.blockNumber<64,'Review is too old; start again');
+  // A curve trade's era ends CURVE_ERA_PERIOD blocks after the attested block: signed too late, it
+  // could no longer be included.
+  if(isCurveCommand(command))requireThat(s.head-i.context.blockNumber<=CURVE_ERA_PERIOD-2,'This trade can no longer be included; review it again');
+  // A curve trade included after its deadline is rejected (a buy is refunded later): stop first.
+  const deadline=review.curve?.deadline;
+  if(deadline!==undefined)requireThat(s.head<deadline,'The trade deadline passed; review it again');
   const nonce=await rpc<number>('system_accountNextIndex',[address]);
   requireThat(nonce===i.context.nonce,'Account nonce changed; review again');
   // A progressive mint carries no QLYP sequence; the service's live view can only make it refuse.
@@ -299,11 +367,18 @@ export async function recheck(review:Review,pinned:Manifest,address:string):Prom
   // A rate-derived fee is valid only on chains that contain the block it was priced at.
   const b=review.fees?.block;
   if(b)requireThat(i.context.blockNumber===b.height&&i.context.blockHash===b.hash,'Prepared at another block than the attested one');
+  // A curve trade is signed on the block its terms were attested at, like a lot mint.
+  const curved=isCurveCommand(command);
+  requireThat(!curved||review.curve,'Curve trades are reviewed from attested state');
+  const cb=review.curve?.block;
+  if(curved)requireThat(i.context.blockNumber===cb!.height&&i.context.blockHash===cb!.hash,'Prepared at another block than the attested one');
+  // And at the sequence attested there, which the call below is rebuilt with.
+  if(curved)requireThat(BigInt(i.sequence)===BigInt(review.curve!.sequence),CURVE_SEQUENCE_ERROR);
   checkQlyphsFee(command,t,i.costs.platformFee,basis);
   if (nativeOutlay(command,t)!==undefined)
     checkPayerBalance(await api<NativeBalance>('/api/balance?owner='+i.owner),{...i.costs,tip},command,t,basis);
   // Re-check the symbol right before signing: another claim may have landed since the review.
   await checkSymbol(command,api);
   if(command.kind!=='mintProgressive')
-    requireThat(hex(buildCall(pinned.genesis,i.owner,BigInt(i.sequence),command,t,undefined,basis))===i.callHex,'Call changed after approval');
+    requireThat(hex(buildCall(pinned.genesis,i.owner,BigInt(i.sequence),command,t,undefined,basis,curved?curveRules():undefined,fundedPool(command,review.curve)))===i.callHex,'Call changed after approval');
 }

@@ -27,7 +27,10 @@ export interface ExtensionAPI {
     get(keys: string|string[]|null): Promise<Record<string,unknown>>;
     set(items: Record<string,unknown>): Promise<void>;
     setAccessLevel?: (options: {accessLevel:'TRUSTED_CONTEXTS'})=>Promise<void>;
-  }};
+  };
+  /** A saved key changed, in any of the extension's views; Qlyphs Keys has none. */
+  onChanged?: Event<(changes:Record<string,unknown>, area:string)=>void>;
+  };
   tabs: {
     create(options: {url:string}): Promise<{id?:number}>;
     get(id:number): Promise<{id?:number;windowId?:number;url?:string;status?:string}>;

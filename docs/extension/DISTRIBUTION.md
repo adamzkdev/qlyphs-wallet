@@ -1,9 +1,10 @@
 # Packaging and store distribution
 
-The extension is published in the Chrome Web Store; it is not listed on Firefox Add-ons yet. From
-0.9.0, store packages use the store build (README, Store build): mainnet with reviewed pins and the
-reviewed mainnet witness policy, plus the public testnet with its own policy, hidden until the user
-shows test networks. Development and other switchable builds are for local installation only. See
+The extension is published in the Chrome Web Store; it is not listed on Firefox Add-ons yet. In
+0.9.0, store packages used the store build (README, Store build): mainnet plus the public testnet.
+From 0.10.0 they are the mainnet build (the Mainnet column below) with the reviewed pins and the
+reviewed mainnet witness policy, which carries the curve (block 312,600) and the move of listed lot
+tokens to it (block 312,900). Development and other switchable builds are for local installation only. See
 [mainnet notes](../MAINNET.md).
 
 ## Build profiles

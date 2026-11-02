@@ -50,6 +50,7 @@ import {
   switchNetwork,
   VERSION,
   LOCAL_NETWORK,
+  PUBLIC_TESTNET,
 } from './config.ts';
 import { api, digestOf, network, prepare, recheck, rpc, signingContext, submitToNode, tipBlock } from './network.ts';
 import { parseInscription, qlyphSummaries } from './qlyphs.ts';
@@ -70,6 +71,7 @@ import { reviewSignIn, signSignIn } from './site-session.ts';
 import { publicKeyOf, reviewSolanaVault, signSolanaVault } from './solana-vault.ts';
 import type { SolanaVaultReview } from './solana-vault.ts';
 import type { SiteSessionChallenge } from '../../../packages/provider/src/site-session.ts';
+import type { FailureReason } from '../../../packages/provider/src/index.ts';
 import { parseRequest, exact, pageOrigin, sameExtensionPage, Requests } from './requests.ts';
 import type { BoundDocument, Request } from './requests.ts';
 import {
@@ -113,28 +115,74 @@ import type { QtcPrice, UsdRange } from './qtc-price.ts';
 import type { FeeQuote } from './fees.ts';
 import { feeKept } from './fee-copy.ts';
 import {
+  CURVE_OFF_ERROR,
+  curveRulesFor,
+  curveViewRecords,
+  isCurveCommand,
+  reviewCurve,
+  sameCurveRules,
+  CURVE_UNVERIFIED_ERROR,
+} from './curve.ts';
+import type { CurveReview } from './curve.ts';
+import {
+  checkLegacyLine,
+  isLegacyPaid,
+  LEDGER_UNVERIFIED_ERROR,
+  legacyViewRecords,
+} from './curve-network.ts';
+import {
+  checkFromA,
+  checkSignedEra,
+  curveMayStart,
+  curveOnHistory,
+  fromAViewRecords,
+  lotLandsBefore,
+  needsFromACheck,
+} from './curve-start.ts';
+import type { FromACheck } from './curve-start.ts';
+import {
+  checkClosingEra,
+  checkMove,
+  checkNotMigrate,
+  isMoveCommand,
+  migrationOf,
+  migrationRulesFor,
+  moveMayStart,
+  moveViewRecords,
+  refuseMigrateRequest,
+} from './migration-checks.ts';
+import type { MoveCheck } from './migration-checks.ts';
+import { MOVE_UNVERIFIED } from './migration-copy.ts';
+import { tokenMove } from './migration-stage.ts';
+import type { TokenMove } from './migration-stage.ts';
+import { balanceOf } from '../../../packages/native/src/protocol.ts';
+import { MAX_VIEW_ASSETS } from '../../native/src/pq/view.ts';
+import { attestedSessionAsset } from './lot-closure.ts';
+import {
   PROGRESSIVE_MINT_LOTS,
   PROGRESSIVE_MINT_PROFILE_V2,
   progressiveLotFee,
 } from '../../../packages/native/src/progressive-mint.ts';
 import {
+  encodeEra,
   extrinsicHash,
   parseSignedExtrinsic,
 } from '../../../packages/chain/src/codec/extrinsic.ts';
 import { parseCommand, json } from '../../native/src/commands.ts';
 import type { Command } from '../../native/src/commands.ts';
+import { fixedBasis } from '../../../packages/native/src/commands.ts';
 import { NO_TIP_ERROR, parseTip } from '../../../packages/native/src/tip.ts';
 import {
   attestationPolicy,
   attestedAsset,
-  attestedFees,
   attestedLot,
+  attestedView,
   authorizePurchase,
   pqConfigured as policyBundled,
   policyPerNetwork,
   usePolicy,
 } from '../../native/web/pq-guard.ts';
-import type { AttestedAsset } from '../../native/web/pq-guard.ts';
+import type { AttestedAsset, AttestedView } from '../../native/web/pq-guard.ts';
 import {
   base58,
   capabilities,
@@ -569,6 +617,11 @@ function transferDisplay(review: Review): Partial<Transaction> {
   // A mint names its token in Activity; what it minted is in the transaction's detail.
   if ((c.kind === 'mint' || c.kind === 'mintProgressive') && review.asset)
     return { symbol: review.asset.definition.symbol, asset: String(c.asset) };
+  // A curve buy sends its funding to the token's pool; a sell moves tokens back to the curve.
+  if (c.kind === 'buyCurve' && review.curve)
+    return { amount: review.curve.funding, to: review.curve.pool, symbol: 'QTC', decimals: 12 };
+  if (c.kind === 'sellCurve' && review.curve)
+    return { amount: String(c.amount), symbol: review.curve.symbol, decimals: 6 };
   return {};
 }
 /** What the operation pays besides the network fee, as reviewed, for Activity. */
@@ -616,9 +669,12 @@ function permitted(c: Connection): boolean {
   const grant = state.grants[c.origin];
   return !!grant && grant.owner === account().owner && grant.genesis === state.manifest.genesis;
 }
-/** Projection is identical for reads/events and contains no private account metadata. */
+/** Projection is identical for reads/events and contains no private account metadata. A connected
+ * site keeps seeing its account while the wallet is locked: it learned that address when it
+ * connected, and the lock guards signing, which asks for the password in the review window. Only a
+ * disconnect, a revoked site or another active account removes it. */
 function projected(c: Connection): ProviderState {
-  const accounts = isUnlocked() && permitted(c) ? [account()] : [];
+  const accounts = permitted(c) ? [account()] : [];
   return { accounts, network: state.manifest ?? null, connected: accounts.length !== 0 };
 }
 function publishStates(): void {
@@ -692,16 +748,18 @@ function finish(id: string, value: unknown, release = true): void {
   job.reply(value);
   if (job.kind !== 'connect' && release) walletBusy = false;
 }
-function cancel(id: string, code: PublicErrorCode = 'CONTEXT_CHANGED'): void {
+function cancel(id: string, code: PublicErrorCode = 'CONTEXT_CHANGED', reason?: FailureReason): void {
   const j = jobs.get(id);
   if (!j) return;
   j.cancelled = true;
   requests.remove(id);
   // A signing handler keeps its mutex until its finally block has completed.
-  if (j.phase === 'review') finish(id, { error: publicError({ code }, code, 'not-submitted') });
+  if (j.phase === 'review') finish(id, { error: publicError({ code }, code, 'not-submitted', reason) });
 }
-function invalidate(predicate: (j: Job) => boolean): void {
-  for (const [id, j] of jobs) if (predicate(j)) cancel(id);
+/** Cancels the jobs `predicate` selects; `reason` says why when it is more than a changed context
+ * (the review window closed, the page left). */
+function invalidate(predicate: (j: Job) => boolean, reason?: FailureReason): void {
+  for (const [id, j] of jobs) if (predicate(j)) cancel(id, 'CONTEXT_CHANGED', reason);
 }
 // Chrome stops an idle extension service worker after about 30 seconds, which would drop an
 // unlocked session long before its fifteen-minute deadline. While unlocked, a trivial extension API
@@ -1035,6 +1093,8 @@ async function createJob(
     } else if (kind === 'transaction') {
       await history();
       requireSettledAccount(a);
+      // A site never gets the wallet to sign a MIGRATE, whatever it calls it.
+      refuseMigrateRequest(input);
       const command = parseCommand(input);
       if (command.kind === 'buy')
         requireThat(pqConfigured(), 'Purchases disabled: no bundled PQ witness policy');
@@ -1056,14 +1116,73 @@ async function createJob(
       // signature will then commit to.
       const attested =
         command.kind === 'mintProgressive' ? await attestLot(a, command) : undefined;
-      const quote =
+      let quote =
         command.kind === 'deploy' ||
         command.kind === 'inscribe' ||
         command.kind === 'deployProgressive' ||
         command.kind === 'deployProgressiveV2'
           ? await quoteFor(a, command)
           : undefined;
-      job.review = await prepare(state.manifest!, a.owner, input, attested, quote);
+      const activation = curveRulesFor(PROFILE.network);
+      const { check: fromA, view: fromAView } = await checkedFromA(a, command);
+      // A curve trade's move check reads the curve's own view below; anything else reuses this one.
+      let moved = isCurveCommand(command) ? undefined : await checkedMove(a, command, fromAView);
+      // On the curve's own chain a full ledger refuses a legacy token creation, inscription or new
+      // holder's mint and keeps its fee: the ledger's size comes from both witnesses first.
+      if (isLegacyPaid(command) && activation && !curveOnHistory(activation)) {
+        requireThat(pqConfigured(), LEDGER_UNVERIFIED_ERROR);
+        let attestedTip;
+        try {
+          attestedTip = await attestedView(
+            a.owner,
+            a.genesis,
+            legacyViewRecords(command),
+            tipBlock,
+            API + VIEW_ENDPOINT,
+          );
+        } catch (cause) {
+          throw Error(LEDGER_UNVERIFIED_ERROR, { cause });
+        }
+        checkLegacyLine(command, a.owner, attestedTip, activation);
+      }
+      // A curve trade is reviewed from both witnesses' view of the records it reads at the best
+      // block, and a curve deploy is priced there too: one attestation, one block, which the era is
+      // born at. A view's size depends on the trade, never on the size of the whole state.
+      let curve: CurveReview | undefined;
+      if (isCurveCommand(command)) {
+        const rules = curveRulesFor(PROFILE.network);
+        requireThat(rules && pqConfigured(), CURVE_OFF_ERROR);
+        let attestedTip;
+        try {
+          attestedTip = await attestedView(
+            a.owner,
+            a.genesis,
+            curveViewRecords(command),
+            tipBlock,
+            API + VIEW_ENDPOINT,
+          );
+        } catch (cause) {
+          throw Error(CURVE_UNVERIFIED_ERROR, { cause });
+        }
+        // The witnesses read the curve under the activation this build signs for, or not at all.
+        requireThat(attestedTip.curve === null || sameCurveRules(attestedTip.curve, rules!), CURVE_OFF_ERROR);
+        curve = reviewCurve(command, a.owner, a.genesis, attestedTip, rules!);
+        moved = await checkedMove(a, command, attestedTip);
+        if (command.kind === 'deployCurve') {
+          const feeRules = feeRulesFor(PROFILE.network);
+          quote = quoteFees(
+            command,
+            a.owner,
+            a.genesis,
+            feeRules,
+            feeRules ? attestedTip : undefined,
+            attestationPolicy()?.rulesHash,
+            fixedBasis(rules!, attestedTip.block.height + 1),
+            rules!,
+          );
+        }
+      }
+      job.review = await prepare(state.manifest!, a.owner, input, attested, quote, '0', curve, fromA, moved);
     } else await network(state.manifest!);
     current(job);
     const p = requests.add(doc, job);
@@ -1137,20 +1256,35 @@ async function reviewPlacement(tabId?: number): Promise<{ width: number; height:
 // A single policy is the test network's: mainnet never uses it. A policy per network applies to its own.
 const pqConfigured = (): boolean =>
   policyBundled() && (policyPerNetwork || !(SWITCHABLE && NETWORK === 'mainnet'));
+/** Where a wallet asks for both witnesses' view of the records an operation reads, at a block. */
+const VIEW_ENDPOINT = '/api/attestations/tip/view';
 /** The wallet's own price of a create or inscribe. With a fee schedule, only from both witnesses'
- * attestation of the best block, which the signature's era is then born at. */
+ * view at the best block, which the signature's era is then born at: the fee state, and the symbol a
+ * creation claims. */
 async function quoteFor(a: Account, command: Parameters<typeof quoteFees>[0]): Promise<FeeQuote> {
   const rules = feeRulesFor(PROFILE.network);
-  if (rules === null) return quoteFees(command, a.owner, a.genesis, null);
+  // No schedule: the fixed fees of the block it lands in, which a curve network may set from a
+  // height (only then is the best block read).
+  if (rules === null) {
+    const curve = curveRulesFor(PROFILE.network) ?? undefined;
+    const fixed = curve?.fees ? fixedBasis(curve, (await tipBlock()).height + 1) : undefined;
+    return quoteFees(command, a.owner, a.genesis, null, undefined, undefined, fixed);
+  }
   const pinned = attestationPolicy();
   requireThat(pqConfigured() && pinned, FEES_UNVERIFIED_ERROR);
   let attested;
   try {
-    attested = await attestedFees(a.owner, a.genesis, tipBlock, API + '/api/attestations/tip');
+    attested = await attestedView(
+      a.owner,
+      a.genesis,
+      { assets: [], symbols: command.kind === 'inscribe' ? [] : [command.symbol] },
+      tipBlock,
+      API + VIEW_ENDPOINT,
+    );
   } catch {
     throw Error(FEES_UNVERIFIED_ERROR);
   }
-  return quoteFees(command, a.owner, a.genesis, rules, attested, pinned!.rulesHash);
+  return quoteFees(command, a.owner, a.genesis, rules, attested, pinned!.rulesHash, undefined, curveRulesFor(PROFILE.network) ?? undefined);
 }
 // Qlyphs Keys reports whether its browser may run sessions (not mobile, WebKit or without a shared
 // worker). A browser extension asks the runtime for its system instead: sessions only on desktop
@@ -1228,13 +1362,7 @@ async function reviewMintSession(
   // Only other accounts' unsettled sessions can fill the ledger: this one's history is settled.
   const records = pruneMintRecords();
   requireThat(records >= 1, RECORDS_FULL);
-  const view = await attestedAsset(
-    a.owner,
-    a.genesis,
-    terms.asset,
-    tipBlock,
-    API + '/api/attestations/tip',
-  );
+  const view = await attestedAsset(a.owner, a.genesis, terms.asset, tipBlock, API + VIEW_ENDPOINT);
   const next = view.next;
   requireThat(next, 'All lots of this token are minted');
   requireThat(
@@ -1360,7 +1488,7 @@ async function reviewSender(sender: UISender, id: string): Promise<Job> {
 }
 /** Both witnesses' terms for the next lot, at a recent best block the mint will then be signed on. */
 function attestLot(a: Account, command: Extract<Command, { kind: 'mintProgressive' }>) {
-  return attestedLot(a.owner, a.genesis, command.asset, command.lot, tipBlock, API + '/api/attestations/tip');
+  return attestedLot(a.owner, a.genesis, command.asset, command.lot, tipBlock, API + VIEW_ENDPOINT);
 }
 /** Review a mint session again with the tip every payment will carry: the next lot is attested
  * again and the new review has its own id and digest, so an approval of the old one is refused. */
@@ -1373,6 +1501,120 @@ async function retipSession(job: Job, tip: string): Promise<MintSessionReview> {
   requireThat(job.phase === 'review' && turn === job.retips, 'Review changed; approve the new request');
   job.mintReview = review;
   return review;
+}
+/** Where the curve starts on a ledger with history, the attested checks of an operation that could
+ * land from its start (curve-start.ts checkFromA): the admission lines, listings per asset and the
+ * holdings line. Read from both witnesses only for such an operation; before, nothing more is read
+ * than the node's best block. */
+async function checkedFromA(
+  a: { owner: string; genesis: string },
+  command: Command,
+): Promise<{ check?: FromACheck; view?: AttestedView }> {
+  const activation = curveRulesFor(PROFILE.network);
+  if (!curveOnHistory(activation) || !needsFromACheck(command) || !curveMayStart(activation, (await tipBlock()).height))
+    return {};
+  requireThat(pqConfigured(), LEDGER_UNVERIFIED_ERROR);
+  let attestedTip;
+  try {
+    attestedTip = await attestedView(a.owner, a.genesis, fromAViewRecords(command), tipBlock, API + VIEW_ENDPOINT);
+  } catch (cause) {
+    throw Error(LEDGER_UNVERIFIED_ERROR, { cause });
+  }
+  return {
+    check: checkFromA(command, a.owner, attestedTip, activation, migrationRulesFor(PROFILE.network)),
+    view: attestedTip,
+  };
+}
+/** Where lot tokens move to the curve, the attested move check of an operation that could land from
+ * the closing height C (migration-checks.ts checkMove). `view`, when given, is a view of the same
+ * records read for another check of this review; otherwise one is read here. Before C is in reach
+ * nothing more is read than the node's best block. */
+async function checkedMove(
+  a: { owner: string; genesis: string },
+  command: Command,
+  view?: AttestedView,
+): Promise<MoveCheck | undefined> {
+  const rules = migrationRulesFor(PROFILE.network);
+  if (!rules || !isMoveCommand(command) || !moveMayStart(rules, view?.block.height ?? (await tipBlock()).height))
+    return undefined;
+  let attested = view;
+  if (!attested) {
+    requireThat(pqConfigured(), MOVE_UNVERIFIED);
+    try {
+      attested = await attestedView(a.owner, a.genesis, moveViewRecords(command), tipBlock, API + VIEW_ENDPOINT);
+    } catch (cause) {
+      throw Error(MOVE_UNVERIFIED, { cause });
+    }
+  }
+  return checkMove(command, { block: attested.block, migration: migrationOf(attested) }, rules);
+}
+/** Where each of `assets` stands in the move of lot tokens to the curve for the selected account
+ * (migration-stage.ts tokenMove), for display. Before C the rules say which tokens move and both
+ * witnesses' view, when it can be read, what the account holds of them and whether a lot payment of
+ * its own is owed back; from C the view also states the move, and answers for the replacement of each
+ * retired lot token. A token the move does not concern is left out. */
+async function tokenMoves(assets: string[]): Promise<Record<string, TokenMove>> {
+  const rules = migrationRulesFor(PROFILE.network);
+  if (!rules || !assets.length) return {};
+  const a = account();
+  const head = (await tipBlock()).height;
+  // Before C only the listed lot tokens are concerned.
+  const asked = head < rules.close ? assets.filter((id) => rules.assets.includes(id)) : assets;
+  if (!asked.length) return {};
+  const moves = (view: AttestedView | null) =>
+    Object.fromEntries(
+      asked.flatMap((id) => {
+        const st = view?.state;
+        const definition = st?.assets.get(id)?.definition;
+        const refund = st?.assets.get(id)?.closed?.refund;
+        const move = tokenMove({
+          asset: id,
+          owner: a.owner,
+          rules,
+          head,
+          migration: view ? migrationOf(view) : null,
+          held: st ? balanceOf(st, id, a.owner) : 0n,
+          refundOwed: refund?.payer === a.owner,
+          symbol: definition?.symbol ?? null,
+          decimals: definition?.decimals ?? null,
+        });
+        return move ? [[id, move]] : [];
+      }),
+    );
+  const read = (ids: string[]) =>
+    attestedView(a.owner, a.genesis, { assets: [...new Set(ids)].sort(), symbols: [] }, tipBlock, API + VIEW_ENDPOINT);
+  if (!pqConfigured()) return moves(null);
+  try {
+    let view = await read(asked);
+    // A retired lot token's stage is its replacement's: read the view again with the replacements.
+    const replacements = (migrationOf(view)?.assets ?? []).flatMap((x) => (x.replacement ? [x.replacement] : []));
+    const all = [...new Set([...asked, ...replacements])];
+    if (replacements.some((r) => !asked.includes(r)) && all.length <= MAX_VIEW_ASSETS) view = await read(all);
+    return moves(view);
+  } catch {
+    // Unconfirmed: listed lot tokens say so (or, before C, only that they move), and every signature
+    // still runs its own checks.
+    return moves(null);
+  }
+}
+/** The listed lot tokens this account no longer holds but is owed tokens for: a lot it paid for after
+ * minting closed is credited in the replacement, whatever its balance. Read for every listed token,
+ * a view at a time, and kept for a few minutes per account. */
+const owedCache = new Map<string, { at: number; moves: Record<string, TokenMove> }>();
+const OWED_CACHE_MS = 5 * 60_000;
+async function owedMoves(): Promise<Record<string, TokenMove>> {
+  const rules = migrationRulesFor(PROFILE.network);
+  if (!rules || !pqConfigured()) return {};
+  const a = account();
+  const key = a.genesis + a.owner;
+  const kept = owedCache.get(key);
+  if (kept && Date.now() - kept.at < OWED_CACHE_MS) return kept.moves;
+  const found: Record<string, TokenMove> = {};
+  for (let i = 0; i < rules.assets.length; i += MAX_VIEW_ASSETS)
+    for (const [id, move] of Object.entries(await tokenMoves(rules.assets.slice(i, i + MAX_VIEW_ASSETS))))
+      if (move.receive && move.receive.kind !== 'none' && move.receive.refund) found[id] = move;
+  owedCache.set(key, { at: Date.now(), moves: found });
+  return found;
 }
 /** Prepare an operation again with the priority tip the user picked in its review: a new review
  * with a new digest, so an approval of the old one is refused. */
@@ -1387,7 +1629,10 @@ async function retip(id: string, tip: string, sender: Sender): Promise<Review | 
   const turn = ++job.retips;
   // A lot mint is attested again; any other operation is prepared again from its command.
   const attested = command.kind === 'mintProgressive' ? await attestLot(a, command) : undefined;
-  const review = await prepare(state.manifest!, a.owner, command, attested, undefined, tip);
+  // Near the curve's start the attested checks run again too, or the new review would be refused.
+  const { check: fromA, view: fromAView } = await checkedFromA(a, command);
+  const moved = await checkedMove(a, command, fromAView);
+  const review = await prepare(state.manifest!, a.owner, command, attested, undefined, tip, undefined, fromA, moved);
   current(job);
   // A newer choice, or an approval that started meanwhile, wins over this one.
   requireThat(job.phase === 'review' && turn === job.retips, 'Review changed; approve the new request');
@@ -1465,6 +1710,23 @@ async function approve(
       );
       current(job);
     }
+    // Where a curve starts on this ledger, the era about to be signed is judged once more: a lot or
+    // a legacy token creation is signed only when its last valid block is below the start.
+    const context = signingContext(review);
+    const reviewed = parseCommand(review.command);
+    const activation = curveRulesFor(PROFILE.network);
+    const signedEra = encodeEra({
+      kind: 'mortal',
+      period: context.period,
+      blockNumber: context.blockNumber,
+      blockHash: context.blockHash,
+    });
+    checkSignedEra(reviewed, activation, signedEra, context.blockNumber);
+    // A listed lot token is sent, listed or minted only when its last valid block is below C, and no
+    // MIGRATE is ever signed here.
+    const migration = migrationRulesFor(PROFILE.network);
+    checkClosingEra(reviewed, migration, signedEra, context.blockNumber, review.moved);
+    checkNotMigrate(fromHex(review.intent.callHex));
     requireThat(Date.now() < review.intent.expiresAt, 'Review expired during verification');
     const selectedClear = await walletClear(state.vault!, job.epoch);
     let phrase: string;
@@ -1483,7 +1745,7 @@ async function approve(
       signed = signer.signCallFromMnemonic(
         phrase,
         fromHex(review.intent.callHex),
-        signingContext(review),
+        context,
         state.derived?.index ?? 0,
         0,
         0,
@@ -1500,6 +1762,9 @@ async function approve(
         parsed.tip === BigInt(review.tip ?? '0'),
       'SDK signature output failed validation',
     );
+    // The era the signature actually carries, checked before the bytes are kept or sent.
+    checkSignedEra(reviewed, activation, parsed.eraBytes, context.blockNumber);
+    checkClosingEra(reviewed, migration, parsed.eraBytes, context.blockNumber, review.moved);
     const hash = extrinsicHash(signed);
     tx = {
       hash,
@@ -1544,6 +1809,7 @@ async function approve(
       ...(review.command.kind === 'deploy' ||
       review.command.kind === 'deployProgressive' ||
       review.command.kind === 'deployProgressiveV2' ||
+      review.command.kind === 'deployCurve' ||
       review.command.kind === 'inscribe'
         ? { asset: assetId(job.owner, BigInt(review.intent.sequence)) }
         : {}),
@@ -1876,7 +2142,7 @@ const journalNeverRan = (hash: string): boolean =>
 function mintDeps(b: MintBinding, record: MintSessionRecord): SessionDeps {
   const asset = record.terms.asset;
   const attest = (latest: () => Promise<{ height: number; hash: string }>, signal: AbortSignal) =>
-    attestedAsset(b.owner, b.genesis, asset, latest, API + '/api/attestations/tip', signal);
+    attestedSessionAsset(b.owner, b.genesis, asset, latest, API + VIEW_ENDPOINT, signal);
   return {
     now: () => Date.now(),
     sleep: (ms, signal) =>
@@ -1895,6 +2161,7 @@ function mintDeps(b: MintBinding, record: MintSessionRecord): SessionDeps {
     proofs: { onAncestry, proveLineage, findInclusion, locatePayment, proveInclusion },
     attestTip: (signal) => attest(tipBlock, signal),
     attestAt: (block, signal) => attest(() => Promise.resolve(block), signal),
+    lotLandsBefore: (height) => lotLandsBefore(curveRulesFor(PROFILE.network), height),
     async prepare(view): Promise<Quote> {
       const next = view.next;
       requireThat(next, 'All lots of this token are minted');
@@ -2490,7 +2757,7 @@ browser.runtime.onConnect.addListener((port) => {
       c.alive = false;
       stopMintSessions('disconnected', (b) => b.connection === c);
       connections.delete(c);
-      invalidate((j) => j.connection === c);
+      invalidate((j) => j.connection === c, 'cancelled');
     });
   } catch {
     port.disconnect();
@@ -2503,7 +2770,7 @@ function invalidateTab(tabId: number): void {
       c.alive = false;
       // Any URL change counts, in-page navigation included: the page that asked may be gone.
       stopMintSessions('disconnected', (b) => b.connection === c);
-      invalidate((j) => j.connection === c);
+      invalidate((j) => j.connection === c, 'cancelled');
       try {
         c.port.disconnect();
       } catch {
@@ -2517,7 +2784,7 @@ browser.tabs.onUpdated.addListener((id, change) => {
 });
 browser.tabs.onRemoved.addListener(invalidateTab);
 browser.windows.onRemoved.addListener((id) => {
-  invalidate((j) => j.windowId === id);
+  invalidate((j) => j.windowId === id, 'cancelled');
   // Closing the progress window ends signing; Keys reports it before dropping the site's port.
   for (const [request, run] of mintWindows)
     if (run.binding.windowId === id) {
@@ -2887,6 +3154,38 @@ async function handleUI(message: unknown, sender: UISender): Promise<unknown> {
         current,
         matches: !!state.manifest && sameNetwork(state.manifest, current),
       };
+    }
+    case 'network-adopt': {
+      // A public test network may be reset onto a new chain. A wallet pinned to the old one keeps
+      // refusing to send; here its owner, unlocked and asked in the wallet's own window, moves the
+      // pin to the chain the services report now. Never on mainnet, whose pin is compiled in.
+      exact(m, ['action', 'genesis']);
+      requireThat(PUBLIC_TESTNET && PROFILE.network !== 'mainnet', 'Only a test network can be changed here');
+      requireThat(!new URL(sender.url!).searchParams.has('request'), 'Change the network from the wallet itself');
+      requireThat(state.vault && isUnlocked(), 'Unlock wallet first');
+      requireThat(!walletBusy && !keyBusy && !switching, 'Finish the current operation first');
+      const s = await network();
+      requireThat(typeof m.genesis === 'string' && s.manifest.genesis === m.genesis, 'Network changed; review again');
+      if (state.manifest && sameNetwork(state.manifest, s.manifest)) return true;
+      stopMintSessions('network');
+      abortMintSettling();
+      invalidate(() => true);
+      // The old chain's history means nothing on the new one, as when test endpoints change.
+      const old = state.manifest;
+      if (old) state.transactions = state.transactions.filter((t) => t.genesis !== old.genesis);
+      state.manifest = s.manifest;
+      await save();
+      for (const c of [...connections]) {
+        c.alive = false;
+        invalidate((j) => j.connection === c);
+        try {
+          c.port.disconnect();
+        } catch {
+          /* gone */
+        }
+        connections.delete(c);
+      }
+      return true;
     }
     case 'configure': {
       exact(m, ['action', 'genesis']);
@@ -3546,6 +3845,22 @@ async function handleUI(message: unknown, sender: UISender): Promise<unknown> {
           throw error;
         }
       return { removed };
+    }
+    case 'token-moves': {
+      exact(m, ['action', 'assets']);
+      requireThat(
+        Array.isArray(m.assets) &&
+          m.assets.length <= MAX_VIEW_ASSETS &&
+          m.assets.every((x: unknown) => typeof x === 'string' && ASSET_ID.test(x)),
+        'Invalid asset',
+      );
+      requireThat(state.vault && isUnlocked(), 'Unlock wallet first');
+      return await tokenMoves(m.assets as string[]);
+    }
+    case 'owed-moves': {
+      exact(m, ['action']);
+      requireThat(state.vault && isUnlocked(), 'Unlock wallet first');
+      return await owedMoves();
     }
     case 'token-market': {
       exact(m, ['action', 'asset']);

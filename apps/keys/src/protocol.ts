@@ -9,10 +9,32 @@ export const REQUEST_CHANNEL = 'qlyphs:request:1';
 export const RESPONSE_CHANNEL = 'qlyphs:response:1';
 export const MAX_MESSAGE = 8192;
 export const POPUP_NAME = 'qlyphs-keys';
+/** The window a dapp opens for the keys release at `keysOrigin` and `base`. One name per release: a
+ * page that uses two (one per network) must never hand one wallet's window to the other. */
+export const popupName = (keysOrigin: string, base = '/') =>
+  `${POPUP_NAME}:${keysOrigin}${base === '/' ? '' : base}`;
 export const POPUP_WIDTH = 480;
 export const POPUP_HEIGHT = 740;
-export const connectURL = (keysOrigin: string, dappOrigin: string) =>
-  keysOrigin + '/connect?origin=' + encodeURIComponent(dappOrigin);
+export const connectURL = (keysOrigin: string, dappOrigin: string, base = '/') =>
+  keysOrigin + base + 'connect?origin=' + encodeURIComponent(dappOrigin);
+/** A keys release: its exact origin, and the path it is served under, `/` or `/<name>/` for a second
+ * release sharing that origin. */
+export interface KeysRelease {
+  origin: string;
+  base: string;
+}
+/** `https://keys.example` or `https://keys.example/<name>/`, with the origin rules of exactOrigin;
+ * null for anything else (other paths, a query, a fragment or credentials). */
+export function keysRelease(value: string): KeysRelease | null {
+  if (exactOrigin(value)) return { origin: value, base: '/' };
+  try {
+    const u = new URL(value);
+    if (!exactOrigin(u.origin) || u.href !== u.origin + u.pathname) return null;
+    return /^\/[a-z0-9][a-z0-9-]{0,30}\/$/.test(u.pathname) ? { origin: u.origin, base: u.pathname } : null;
+  } catch {
+    return null;
+  }
+}
 /** Exact origin: https, or loopback http; no path, query, credentials or trailing slash. */
 export function exactOrigin(value: string): boolean {
   try {

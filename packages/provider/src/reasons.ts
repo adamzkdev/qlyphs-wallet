@@ -135,6 +135,30 @@ export const FAILURE_REASONS = Object.freeze({
     retry: 'no',
     text: 'This wallet cannot do this on this network.',
   },
+  'price-moved': {
+    retry: 'now',
+    text: 'The price moved past your limit. Review the trade again.',
+  },
+  'amount-out-of-range': {
+    retry: 'after-action',
+    text: 'This amount is outside what the trade allows. Change it, then try again.',
+  },
+  'insufficient-tokens': {
+    retry: 'after-action',
+    text: 'Not enough available tokens for this sale.',
+  },
+  'trading-closed': {
+    retry: 'no',
+    text: 'Trading on this token is closed.',
+  },
+  'payouts-busy': {
+    retry: 'no',
+    text: 'Payouts are catching up. Try again once they clear.',
+  },
+  'at-capacity': {
+    retry: 'no',
+    text: 'Qlyphs has reached capacity for new positions. Selling still works.',
+  },
 } as const satisfies Record<string, { retry: ReasonRetry; text: string }>);
 
 export type FailureReason = keyof typeof FAILURE_REASONS;

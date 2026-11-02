@@ -187,6 +187,8 @@ export interface CatalogToken {
     inTier: number;
     leftInTier: number;
     nextTierFee: string | null;
+    /** v2 minting closed with lots left: the token mints no more, holdings stay transferable. */
+    closed: boolean;
   };
   holders: number;
   transactions: number;
@@ -246,6 +248,8 @@ export function catalog(assets: readonly StateAsset[], stats: readonly AssetStat
           inTier: Number(minted - (tier - 1n) * LOTS_PER_TIER),
           leftInTier: Number(tierEnd - minted),
           nextTierFee: tierEnd < PROGRESSIVE_MINT_LOTS ? progressiveLotFee(tierEnd + 1n, profile).toString() : null,
+          // Only a closure leaves lots without a right; display only, never a reason to sign.
+          closed: a.right === null && quote.nextFee !== null,
         };
       } catch {
         // A token the quote cannot read is still listed, without mint progress.

@@ -8,6 +8,7 @@ import { feeBasis, qlyphsFee } from '../../../packages/native/src/commands.ts';
 import type { Command, FeeBasis } from '../../../packages/native/src/commands.ts';
 import { checkFeeRules, FEE_TARGETS_CENTS, feeAt, fee as rateFee, isRateDerived, legacyFee, MIN_GRACE } from '../../../packages/native/src/fee-schedule.ts';
 import type { FeeRules } from '../../../packages/native/src/fee-schedule.ts';
+import type { CurveV3Rules } from '../../../packages/native/src/curve-v3.ts';
 import type { NetworkName } from '../../../packages/native/src/network.ts';
 import type { PublicFeeSchedule } from '../../../packages/native/src/public.ts';
 import {
@@ -79,7 +80,7 @@ export function checkQlyphsFee(
 
 type RateDerived = Extract<
   Command,
-  { kind: 'deploy' | 'inscribe' | 'deployProgressive' | 'deployProgressiveV2' }
+  { kind: 'deploy' | 'inscribe' | 'deployProgressive' | 'deployProgressiveV2' | 'deployCurve' }
 >;
 /** The priced terms of a rate-derived operation, which its review digest binds. `block` is the
  * attested block it is priced at and signed on; null in a build without a fee schedule, which pays
@@ -92,8 +93,10 @@ export interface FeeQuote {
   pending: { effective: number; fee: string } | null;
   rulesHash: string | null;
 }
+// Without a grid the quote's fee is its kind's fixed fee (legacy, or a curve network's own), so the
+// basis that priced it is that fee.
 export const quoteBasis = (q: FeeQuote): FeeBasis =>
-  q.grid ? { rate: BigInt(q.grid.rate) } : { legacy: true };
+  q.grid ? { rate: BigInt(q.grid.rate) } : { legacy: true, fixed: { deploy: BigInt(q.fee), inscribe: BigInt(q.fee) } };
 /** Price `command` for `owner`. With a fee schedule, only from the state both witnesses attest at
  * one block: the fee of its current grid, refused above the wallet ceiling, for a signer that holds
  * no fee schedule role there and a symbol still free there. */
@@ -104,10 +107,15 @@ export function quoteFees(
   rules: FeeRules | null,
   attested?: { block: { height: number; hash: string }; state: State },
   rulesHash?: string,
+  /** Without a schedule: the fixed fees at the block the operation lands in (commands.ts fixedBasis). */
+  fixed: FeeBasis = { legacy: true },
+  /** With a schedule: the curve activation this build signs for, whose fixed fees replace the rate
+   * from their height on (CurveV3Rules.fees). */
+  curve?: CurveV3Rules,
 ): FeeQuote {
   if (rules === null) {
     requireThat(genesis !== MAINNET, MAINNET_FEES_OFF);
-    const fee = qlyphsFee(command, undefined, { legacy: true });
+    const fee = qlyphsFee(command, undefined, fixed);
     requireThat(fee <= rateFee(command, WALLET_MAX_RATE), FEE_CEILING_ERROR);
     return { fee: String(fee), block: null, grid: null, pending: null, rulesHash: null };
   }
@@ -115,7 +123,13 @@ export function quoteFees(
   const s = attested!.state,
     f = s.fees;
   // Throws while the schedule is not active at the attested block and no legacy fee applies there.
-  const basis = feeBasis(s, { progressive: null, progressiveV2: null, feeSchedule: rules }, genesis);
+  // The curve's fixed fees, once active at the block after the attested one, price it instead; the
+  // quote then carries no grid, and its fee is that fixed fee (quoteBasis).
+  const basis = feeBasis(
+    s,
+    { progressive: null, progressiveV2: null, feeSchedule: rules, ...(curve ? { curveV3: curve } : {}) },
+    genesis,
+  );
   const fee = qlyphsFee(command, undefined, basis);
   requireThat(fee <= rateFee(command, WALLET_MAX_RATE), FEE_CEILING_ERROR);
   // A client rule, not consensus: a fee schedule account never pays a user fee from this wallet.

@@ -89,7 +89,14 @@ export function nativeOutlay(command: Command, ticket?: Ticket): bigint | undefi
     case 'deployProgressive':
     case 'deployProgressiveV2':
     case 'mintProgressive':
+    case 'sellCurve':
+    case 'claimCurve':
       return 0n;
+    // The QTC sent to the pool: the signed gross amount, its 1 % trading fee included.
+    case 'buyCurve':
+      return command.amount;
+    case 'deployCurve':
+      return command.buy;
     default:
       return undefined;
   }
@@ -105,13 +112,16 @@ export function checkPayerBalance(
   const outlay = nativeOutlay(command, ticket);
   if (outlay === undefined) return;
   const error =
-    command.kind === 'buy'
+    command.kind === 'buy' || command.kind === 'buyCurve' || (command.kind === 'deployCurve' && command.buy > 0n)
       ? BUY_FUNDS_ERROR
       : command.kind === 'deploy' ||
           command.kind === 'mint' ||
           command.kind === 'deployProgressive' ||
           command.kind === 'deployProgressiveV2' ||
-          command.kind === 'mintProgressive'
+          command.kind === 'mintProgressive' ||
+          command.kind === 'deployCurve' ||
+          command.kind === 'sellCurve' ||
+          command.kind === 'claimCurve'
         ? FEE_FUNDS_ERROR
         : undefined;
   checkSendBalance(balance, costs, outlay, error);

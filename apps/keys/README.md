@@ -15,6 +15,14 @@ messaging, windows and passkeys. It is a Qlyphs product, not an official Quantus
   `progressive-1000-v2` token, at most 25 lots, no tip), in the desktop browsers listed under
   [How it works](#how-it-works); the wallet also requires the witness policy, the progressive
   activation and the pinned ticket charge before it serves one.
+  Curve tokens ([below](../extension/README.md#curve-tokens)) start on mainnet at block 312,600
+  (0.1.20, with the extension's 0.10.0 rules); listed lot tokens freeze at block 312,900 and move to
+  the curve. A build of a source without the mainnet curve pin refuses curve operations on mainnet. Keys runs the extension's
+  review, from the same attested views, so it signs a curve trade's minimum only within 5 % of the
+  attested outcome and shows the slippage limit and price impact; it refuses funding near the
+  curve's settlement line (past 20,000 owed payouts the protocol keeps funding it would refund), a
+  first buy under 0.201 QTC, and legacy paid operations near the ledger's admission lines, and on
+  such a network it prepares no offer (a cancel stays).
 - Accounts: ML-DSA-87 (post-quantum), derivation `m/44'/189189'/0'/0'/0'`, official
   `@quantus-network/wasm@1.0.0` SDK, whose `.wasm` hash is recorded in `BUILD.json`.
 - Every release can be rebuilt from this repository and checked byte for byte against the live site
@@ -144,8 +152,8 @@ a running mint session.
 - Qlyphs fees are computed by the wallet, never taken from the service: a fixed 0.01 QTC per mint,
   the lot fee of a progressive lot, 1% of a purchase price, and for creating a token or inscribing a
   Quark a 25 USD target converted at the on-chain rate of the
-  [fee schedule](../../docs/extension/PROTOCOL-FEES.md). That rate is read from a tip attestation of
-  both witnesses, the transaction is signed at that attested block so a rate change cannot cost the
+  [fee schedule](../../docs/extension/PROTOCOL-FEES.md). That rate is read from both witnesses' tip
+  view of the fee state, the transaction is signed at that attested block so a rate change cannot cost the
   fee, and a fee above the compiled ceiling (1 QTC per creation or inscription) or a blocked ticker
   (`BTC ETH QLYPHS QTC USDC USDT`) is refused. On mainnet the fee schedule starts at block 218,350;
   below it, the attested state prices creation and inscriptions at the fixed legacy fees (1 QTC and
@@ -320,6 +328,15 @@ uses an HTTPS test-network Keys origin passes `network: 'development'`:
 const provider = createKeysProvider({ origin: 'https://keys.testnet.example', network: 'development' });
 ```
 
+A test network may serve a second Keys release under a path of the same origin (`QLYPHS_KEYS_BASE`,
+see [Build and run](#build-and-run)). Name it by that origin and path: the popup opens its connect page
+there, and its window and cached state are its own, while messages are still checked against the
+origin and the popup's own window:
+
+```ts
+const curve = createKeysProvider({ origin: 'https://keys.testnet.example/v3/', network: 'development' });
+```
+
 `capabilities().mintSessions` gives the session limits where sessions are offered, `null` where they
 are not (browsers where Keys does not run sessions: see Mint sessions in
 [How it works](#how-it-works)), and is absent on wallets older than mint sessions: test it for
@@ -388,6 +405,13 @@ origin, so a testnet wallet keeps its own storage and passkeys. The API must all
 (`NATIVE_EXTENSION_ORIGINS` in apps/native), and a witness policy must be that network's
 development policy.
 
+A wallet remembers the chain it first reached and stops sending when the services report another
+one. A test network can be reset onto a new chain, so a testnet build (and a switchable extension
+build on Testnet) offers **Use this test network** under Network details: once the wallet is
+unlocked, two clicks in the wallet's own window move it to the chain the services report now and
+clear the old chain's activity. The account and recovery phrase do not change. Mainnet builds never
+offer it: their chain is compiled in.
+
 ```sh
 cd apps/keys
 QLYPHS_KEYS_PROFILE=production QLYPHS_KEYS_NETWORK=testnet \
@@ -408,6 +432,7 @@ QLYPHS_KEYS_DAPP_ORIGINS='["https://app.testnet.example"]' node build.mjs
 | `NATIVE_PQ_POLICY_FILE` | reviewed public witness policy, required for purchases, progressive lot mints and, where a fee schedule is active (always on mainnet), token creation and inscriptions. A mainnet build accepts only one that matches the pins and the reviewed mainnet `rulesHash` (`deploy/mainnet/witness-policy.json`); a development or testnet build only one that matches its rules inputs; a switchable build rejects it |
 | `NATIVE_PROGRESSIVE_FROM`, `NATIVE_PROGRESSIVE_V2_FROM` | the witnesses' activation heights of progressive-1000-v1 (tag 11) and -v2 (tag 12), checked with `NATIVE_PQ_POLICY_FILE`; unset when they have none |
 | `NATIVE_FEE_SCHEDULE` | the witnesses' fee schedule, strict JSON of a `FeeRules` object ([fee schedule, section 4](../../docs/extension/PROTOCOL-FEES.md#4-activation-model)), or unset for none; refused for mainnet builds; part of `rulesHash`, so it is compared with `NATIVE_PQ_POLICY_FILE` |
+| `NATIVE_CURVE_V3` | the witnesses' curve token activation, strict JSON `{ from, operator, witnesses }`, or unset for none; refused for mainnet builds, and beside `NATIVE_PROGRESSIVE_FROM`, `NATIVE_PROGRESSIVE_V2_FROM` or `NATIVE_FEE_SCHEDULE` (the curve runs without progressive lots and without a fee schedule); part of `rulesHash`. Keys derives every token pool from it ([curve tokens](../extension/README.md#curve-tokens)) |
 | `QLYPHS_KEYS_DAPP_ORIGINS` | JSON array of 1 to 16 exact dapp origins; required for testnet |
 | `QLYPHS_KEYS_SKIP_CORS_CHECK=1` | offline build; the CORS check must then be done by hand |
 | `KEYS_PORT`, `KEYS_LISTEN`, `KEYS_HOST` | `serve.mjs` port, bind address and expected `Host` |

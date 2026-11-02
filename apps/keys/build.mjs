@@ -66,8 +66,14 @@ const developmentRules = mainnet
       process.env.NATIVE_PROGRESSIVE_FROM,
       process.env.NATIVE_PROGRESSIVE_V2_FROM,
       process.env.NATIVE_FEE_SCHEDULE,
+      process.env.NATIVE_CURVE_V3,
     );
 const feeRules = developmentRules?.feeSchedule ?? null;
+// The curve activation the witnesses run, compiled in (QLYPHS_CURVE_RULES) like the fee schedule:
+// the wallet derives every pool address from it. Mainnet has none.
+if (mainnet && process.env.NATIVE_CURVE_V3)
+  throw Error('Mainnet has no progressive-mint-v3 activation; unset NATIVE_CURVE_V3');
+const curveRules = developmentRules?.curveV3 ?? null;
 const pqPolicy = process.env.NATIVE_PQ_POLICY_FILE
   ? policy(JSON.parse(await readFile(process.env.NATIVE_PQ_POLICY_FILE, 'utf8')))
   : null;
@@ -298,9 +304,12 @@ const define = {
   QLYPHS_PLATFORM: JSON.stringify(platform),
   QLYPHS_PQ_POLICY: JSON.stringify(pqPolicy),
   QLYPHS_FEE_RULES: JSON.stringify(feeRules),
+  QLYPHS_CURVE_RULES: JSON.stringify(curveRules),
   QLYPHS_KEYS_ORIGIN: JSON.stringify(keysOrigin),
   QLYPHS_NETWORK_PROFILE: JSON.stringify(networkProfile),
   QLYPHS_NETWORKS: JSON.stringify(networks),
+  // A testnet release may adopt a new test chain after a reset (Settings never offers it on mainnet).
+  QLYPHS_PUBLIC_TESTNET: JSON.stringify(testnet),
   // What the dapp SDK reports until the wallet names its network (a switchable build starts on
   // mainnet; a testnet build runs the development network).
   QLYPHS_KEYS_NETWORK: JSON.stringify(withMainnet ? 'mainnet' : 'development'),

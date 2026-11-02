@@ -24,6 +24,9 @@ export interface IndexerStatus {
   progressiveV2?: { from: number } | null;
   /** First block of the fee schedule on this indexer, or null. Display only. */
   feeSchedule?: { from: number } | null;
+  /** First block of curve tokens (progressive-mint-v3), present only where they are configured.
+   * Display only, like the above. */
+  curveV3?: { from: number } | null;
   ready: boolean;
   head: number;
   finalized: number;
@@ -126,4 +129,7 @@ export interface PublicFeeSchedule {
   frozen: boolean;
   fees: { deploy: string; inscribe: string; mint: string } | null;
   pendingFees: { deploy: string; inscribe: string } | null;
+  /** Present when `fees` are the curve's fixed fees (CurveV3Rules.fees) rather than the current
+   * rate's: the schedule's grids then price no creation. */
+  fixed?: true;
 }

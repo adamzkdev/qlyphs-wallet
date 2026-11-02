@@ -363,4 +363,35 @@
     --rest: color-mix(in srgb, var(--flare) 8%, transparent);
     --edge: var(--flare);
   }
+  /* The network pill (switchable builds): where the wallet reads and sends, one click to the other.
+   * Quiet on mainnet; the test network is tinted, so it is never mistaken for mainnet. */
+  button.network-toggle {
+    --rest: transparent;
+    --hover: var(--control-ghost-hover);
+    --press: var(--control-ghost-press);
+    --ink: var(--muted);
+    --edge: var(--line);
+    gap: 6px;
+    height: 28px;
+    margin-right: var(--space-1);
+    padding: 0 10px;
+    font-size: var(--fs-xs, 12px);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  button.network-toggle:hover:not(:disabled) {
+    --ink: var(--text);
+    --edge: var(--input);
+  }
+  button.network-toggle .network-dot {
+    background: var(--green);
+  }
+  button.network-toggle[data-net='development'] {
+    --rest: var(--warm);
+    --ink: var(--warm-text);
+    --edge: var(--warm-line);
+  }
+  button.network-toggle[data-net='development'] .network-dot {
+    background: var(--flare);
+  }
 }

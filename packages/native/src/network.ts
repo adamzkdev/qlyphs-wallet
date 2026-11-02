@@ -3,6 +3,10 @@ import { checkRules, LEGACY_RULES, MAINNET, mainnetRules } from './protocol.ts';
 import type { Rules } from './protocol.ts';
 import { checkFeeRules } from './fee-schedule.ts';
 import type { FeeRules } from './fee-schedule.ts';
+import { checkCurveRules } from './curve-v3-reducer.ts';
+import type { CurveV3Rules } from './curve-v3.ts';
+import { checkMigrationRules } from './migration.ts';
+import type { MigrationRules } from './migration.ts';
 
 /** Fingerprint of the only development runtime supported by this alpha. */
 export const DEV_RUNTIME_HASH =
@@ -125,15 +129,67 @@ export function feeScheduleInput(network: NetworkName, raw: string | undefined):
   return value === null ? null : checkFeeRules(value);
 }
 
-/** The rules for the configured activations: NATIVE_PROGRESSIVE_FROM (progressive-1000-v1, tag
- * 11), NATIVE_PROGRESSIVE_V2_FROM (progressive-1000-v2, tag 12) and NATIVE_FEE_SCHEDULE. An absent
- * height keeps its tag an unknown operation. Mainnet has no reviewed activation, so any value is
+/** The configured progressive-mint-v3 activation (NATIVE_CURVE_V3): strict JSON
+ * `{ from, operator, witnesses }`, or unset for none. Mainnet never runs it, so any value is refused. */
+export function curveV3Input(network: NetworkName, raw: string | undefined): CurveV3Rules | null {
+  if (raw === undefined || raw === '') return null;
+  requireThat(network === 'development', 'progressive-mint-v3 has no mainnet activation');
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw new Error('invalid curveV3 activation');
+  }
+  return value === null ? null : checkCurveRules(value);
+}
+
+/** The configured token migration (NATIVE_MIGRATION): strict JSON of a `migration` rules field, or
+ * unset for none. It runs only beside a curve on a ledger with history (`curve`, checked by
+ * checkMigrationRules). Mainnet takes its migration from the reviewed release only, so any value is
  * refused. */
+export function migrationInput(network: NetworkName, raw: string | undefined, curve: CurveV3Rules | null): MigrationRules | null {
+  if (raw === undefined || raw === '') return null;
+  requireThat(network === 'development', 'mainnet takes its token migration from the reviewed release only');
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    throw new Error('invalid migration');
+  }
+  return value === null ? null : checkMigrationRules(value, curve ?? undefined);
+}
+
+/** `rules` if they are a deployable curve profile. Either progressive-mint-v3 runs on its own chain
+ * with QLYP-v1's own operations (tokens, transfers, inscriptions, offers) and nothing else, no
+ * progressive lots and no fee schedule; or it starts on a ledger with history (CurveV3Rules.lines),
+ * after progressive-1000-v2 and the fee schedule, the one combination checkRules accepts. On the
+ * curve's own chain, past the ledger's admission line (docs/native/PROGRESSIVE-MINT-V3.md section
+ * 8.2), a lot that would be its buyer's first balance of a token would be paid for and not minted, and
+ * a fee role that never signed could not act, its emergency freeze included: that chain runs neither.
+ * The combination never refuses either by the line. Rules
+ * without the curve are returned as they are. */
+export function curveProfile(rules: Rules): Rules {
+  requireThat(
+    !rules.curveV3 ||
+      rules.curveV3.lines === 'curve' ||
+      (rules.progressive === null && rules.progressiveV2 === null && rules.feeSchedule === null),
+    'the curve runs without progressive lots and without a fee schedule',
+  );
+  return rules;
+}
+
+/** The rules for the configured activations: NATIVE_PROGRESSIVE_FROM (progressive-1000-v1, tag
+ * 11), NATIVE_PROGRESSIVE_V2_FROM (progressive-1000-v2, tag 12), NATIVE_FEE_SCHEDULE,
+ * NATIVE_CURVE_V3 (tags 16 to 19) and NATIVE_MIGRATION (beside a curve on a ledger with history). An
+ * absent height keeps its tag an unknown operation. Mainnet has no reviewed activation, so any value
+ * is refused, and the curve of its own chain takes none of the others (curveProfile). */
 export function progressiveRules(
   network: NetworkName,
   from: string | undefined,
   fromV2: string | undefined,
   fees: string | undefined,
+  curve?: string,
+  migration?: string,
 ): Rules {
   const height = (v: string | undefined, name: string) => {
     if (v === undefined || v === '') return null;
@@ -146,6 +202,11 @@ export function progressiveRules(
     progressiveV2: height(fromV2, 'progressive v2'),
     feeSchedule: feeScheduleInput(network, fees),
   };
+  const curveV3 = curveV3Input(network, curve);
+  const tokens = migrationInput(network, migration, curveV3);
+  // Absent rather than null when off, so that the rules of every network without them keep their
+  // canonical form and fingerprint.
+  if (curveV3) return curveProfile(checkRules({ ...rules, curveV3, ...(tokens ? { migration: tokens } : {}) }));
   return rules.progressive === null && rules.progressiveV2 === null && rules.feeSchedule === null
     ? LEGACY_RULES
     : checkRules(rules);
@@ -158,13 +219,18 @@ export function profileRules(
   from: string | undefined,
   fromV2: string | undefined,
   fees: string | undefined,
+  curve?: string,
+  migration?: string,
 ): Rules {
-  if (profile.network === 'development') return progressiveRules('development', from, fromV2, fees);
+  if (profile.network === 'development')
+    return progressiveRules('development', from, fromV2, fees, curve, migration);
   requireThat(
     !from && !fromV2,
     'mainnet takes progressive activations from the reviewed release only',
   );
+  curveV3Input('mainnet', curve);
   feeScheduleInput('mainnet', fees);
+  migrationInput('mainnet', migration, null);
   return mainnetRules();
 }
 

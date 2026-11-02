@@ -17,6 +17,9 @@ export interface TransactionObservation {
   readonly native: 'unknown' | 'success' | 'failure';
   readonly qlyp: 'unknown' | 'not-applicable' | 'accepted' | 'rejected';
   readonly verdict: string | null;
+  /** What an acceptance with a note adds: the text after `accepted; `, for example a token that
+   * was created while its first buy was refused and is owed back as a refund. Null otherwise. */
+  readonly note: string | null;
   readonly settlement: 'not-applicable' | 'unknown' | 'settled' | 'released';
   readonly finalized: boolean;
   readonly result: 'pending' | 'success' | 'failure' | 'uncertain' | 'expired';
@@ -34,6 +37,8 @@ export interface TrackingOptions {
   timeoutMs?: number;
   intervalMs?: number;
 }
+/** The prefix of a verdict that accepts the operation with a note. */
+const ACCEPTED_WITH_NOTE = 'accepted; ';
 export class TrackingError extends QlyphsError {
   readonly lastObservation: TransactionObservation;
   constructor(code: PublicErrorCode, observation: TransactionObservation) {
@@ -63,6 +68,7 @@ function base(
     native: 'unknown',
     qlyp: ['sendQtc', 'pair'].includes(options.command?.kind ?? '') ? 'not-applicable' : 'unknown',
     verdict: null,
+    note: null,
     settlement:
       options.command?.kind === 'buy' || options.command?.kind === 'cancel'
         ? 'unknown'
@@ -109,8 +115,11 @@ export async function* trackTransaction(
       });
       stopped();
       const finalized = receipt.status === 'finalized';
+      // `accepted; <note>`: the operation was accepted and part of it was not, as when a token is
+      // created and its first buy is refused (a refund is then owed). The operation stands.
+      const note = receipt.verdict?.startsWith(ACCEPTED_WITH_NOTE) ? receipt.verdict.slice(ACCEPTED_WITH_NOTE.length) : null;
       const qlyp =
-        receipt.verdict === 'accepted'
+        receipt.verdict === 'accepted' || note !== null
           ? 'accepted'
           : receipt.verdict?.startsWith('rejected: ')
             ? 'rejected'
@@ -131,6 +140,7 @@ export async function* trackTransaction(
               : 'failure',
         qlyp,
         verdict: receipt.verdict,
+        note,
         finalized,
         result: finalized ? 'uncertain' : 'pending',
         observedAt: Date.now(),
@@ -186,6 +196,7 @@ export async function* trackTransaction(
               : 'failure',
         qlyp,
         verdict: receipt.verdict,
+        note,
         settlement,
         finalized,
         result,

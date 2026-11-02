@@ -177,6 +177,8 @@
         <svg><use href="#i-copy" /></svg><span id="address" class="sr-only"></span>
       </button>
       <span class="header-actions"
+        ><button id="network-toggle" class="network-toggle" type="button" hidden
+          ><i class="network-dot" aria-hidden="true"></i><span id="network-toggle-name">Mainnet</span></button
         ><button
           id="refresh"
           class="icon"
@@ -212,6 +214,13 @@
               Network details
             </button>
             <button id="reload-extension" class="secondary" hidden>Reload extension</button>
+          </div>
+          <div id="adopt-network-box" hidden>
+            <p id="adopt-network-hint" class="field-hint">
+              This test network was reset onto a new chain. Use it to keep this wallet: activity from
+              the old chain is cleared, your account and recovery phrase stay the same.
+            </p>
+            <button id="adopt-network" class="secondary">Use this test network</button>
           </div>
           <div class="network-switch" role="group" aria-label="Network" data-network-switch hidden>
               <button type="button" class="secondary" data-switch-network="mainnet" aria-pressed="false">Mainnet</button>
@@ -254,10 +263,6 @@
             <button id="show-setup-network" class="text-button wide" type="button" data-mainnet="Network details" data-testnet="Testnet details">
               Development network details
             </button>
-            <div class="network-switch" role="group" aria-label="Network" data-network-switch hidden>
-              <button type="button" class="secondary" data-switch-network="mainnet" aria-pressed="false">Mainnet</button>
-              <button type="button" class="secondary" data-switch-network="development" aria-pressed="false" data-testnet="Testnet">Development</button>
-            </div>
             <p class="legal" data-mainnet="Independent, unaudited wallet.">Independent, unaudited wallet. Test funds only.</p>
           </div>
         </div>
@@ -941,15 +946,6 @@
                       <span data-testnet="Testnet">Development<small data-testnet="Test network, free test QTC">Your local network</small></span>
                     </button>
                   </div>
-                  <button
-                    id="show-test-networks"
-                    class="setting-toggle"
-                    type="button"
-                    role="switch"
-                    aria-checked="false"
-                  >
-                    <span>Show test networks</span><span class="switch-track" aria-hidden="true"></span>
-                  </button>
                 </div>
                 <h3 class="display-title endpoints-title">Endpoints</h3>
                 <dl id="endpoint-rows" class="rows"></dl>

@@ -6,6 +6,8 @@ import {
   SEND_FUNDS_ERROR,
   SEND_LOCKED_ERROR,
 } from './send-balance.ts';
+import { LOTS_CLOSED } from '../../../packages/native/src/protocol.ts';
+import { LOTS_CLOSED_TEXT } from './lot-closure-copy.ts';
 import {
   QLYPH_AMOUNT_ERROR,
   QLYPH_MINT_ERROR,
@@ -57,6 +59,8 @@ const REWORDED: Readonly<Record<string, string>> = {
   [MAINNET_FEES_OFF]: 'Qlyphs fees are not active on mainnet yet.',
   'fee schedule not active': 'Qlyphs fees are not active on this network yet.',
   'symbol blocked': TICKER_RESERVED_ERROR,
+  // The chain's reason once v2 lot issuance closed: no lot was signed.
+  [LOTS_CLOSED]: LOTS_CLOSED_TEXT,
 };
 const FALLBACK_MAINNET = 'Wallet operation failed. Check permissions, password and your connection.';
 const FALLBACK_DEV =
@@ -167,6 +171,7 @@ const safe = new Set([
   'The next lot is not final yet; try again shortly',
   'The lot must be signed on its attested block',
   'Prepared at another block than the attested one',
+  'Prepared at another sequence than the attested one; review again',
   'Prepared call differs from requested action',
   'Invalid cost estimate or unexpected platform fee',
   'Another operation is awaiting approval',

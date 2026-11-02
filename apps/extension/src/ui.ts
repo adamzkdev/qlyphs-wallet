@@ -16,7 +16,7 @@ import { mountSculptures } from './sculpture.ts';
 import { browser } from './browser.ts';
 import { explorerURL } from './explorer-link.ts';
 import { incomingBalance, spendableBalance } from './send-balance.ts';
-import { VERSION, EXPLORER, PLATFORM, TESTNET, LOCAL_NETWORK, loadNetwork, reloadEndpoints, useNetwork } from './config.ts';
+import { VERSION, EXPLORER, PLATFORM, TESTNET, PUBLIC_TESTNET, LOCAL_NETWORK, loadNetwork, reloadEndpoints, useNetwork } from './config.ts';
 import { checkEndpoints, hostPatterns } from './endpoints.ts';
 import type { Endpoints } from './endpoints.ts';
 import { MAINNET_BUILD } from './profile.ts';
@@ -76,10 +76,14 @@ import type { Asset, Review, Manifest, Status } from './network.ts';
 import type { SolanaVaultReview } from './solana-vault.ts';
 import { SOLANA_SLOT_MS } from '../../../packages/provider/src/solana-vault.ts';
 import { renderQlyph, qlyphSize } from './qlyph-render.ts';
+import { curveNotices, curveReviewRows, curveWarning } from './curve-copy.ts';
 import { qtcMark, tokenMark } from './token-mark.ts';
 import { platformURL } from './platform-link.ts';
 import type { PlatformPage } from './platform-link.ts';
 import type { CatalogToken, PointsView, TokenProfile } from './platform.ts';
+import { TOKEN_LOTS_CLOSED_TEXT } from './lot-closure-copy.ts';
+import { moveLabel, moveRows, moveStopsSend } from './migration-stage.ts';
+import type { TokenMove } from './migration-stage.ts';
 import { collectionRole } from './collections.ts';
 import { RANGES, chartPaths, defaultRange, formatPrice, marketView, unitPrice } from './market.ts';
 import type { Range, Trade } from './market.ts';
@@ -87,6 +91,7 @@ import { formatUsd, formatUsdChange, formatUsdValue, USD_RANGES } from './qtc-pr
 import type { QtcPrice, UsdRange } from './qtc-price.ts';
 import type { CollectionItem, CollectionRole, CollectionSummary, HeldCollection, Holdings } from './collections.ts';
 import { FEE_KEPT, feeKept, feeValue, LOW_SUPPLY_WARNING, pendingFeeNotice, raceWarning } from './fee-copy.ts';
+import { verdictText } from './verdict-copy.ts';
 /** Display name of an asset: its symbol, or 'Quark #n' for a Quark (1-of-1 inscription, no symbol). */
 const assetName = (a: Asset) =>
   a.definition.policy === 'inscription'
@@ -340,6 +345,10 @@ const labels: Record<string, string> = {
   buy: 'Buy tokens',
   cancel: 'Cancel reservation',
   inscribe: 'Create a Quark',
+  deployCurve: 'Create token',
+  buyCurve: 'Buy tokens',
+  sellCurve: 'Sell tokens',
+  claimCurve: 'Claim creator fees',
 };
 const short = (v: string) => (v.length > 20 ? v.slice(0, 8) + '…' + v.slice(-6) : v);
 function icon(name: string) {
@@ -398,6 +407,9 @@ function backgroundNeedsUpdate() {
     state.backgroundVersion !== VERSION
   );
 }
+/** The chain the network panel offers to adopt, when a test network was reset; null otherwise. */
+let adoptGenesis: string | null = null;
+let adoptArmed = false;
 function message(text: string, error = false, transient = false) {
   clearTimeout(feedbackTimer);
   networkInspection++;
@@ -417,6 +429,8 @@ function message(text: string, error = false, transient = false) {
     ? `Interface v${VERSION} · Background ${state?.backgroundVersion ? 'v' + state.backgroundVersion : 'version unavailable'}. Reload keeps your saved wallet and locks it.`
     : 'Reload keeps your saved wallet and locks it.';
   $('connection-details').hidden = true;
+  $('adopt-network-box').hidden = true;
+  adoptArmed = false;
   $('inspect-network').setAttribute('aria-expanded', 'false');
   $('message').textContent = changedNetwork
     ? 'Checking the saved network… Sending is paused.'
@@ -1114,7 +1128,18 @@ async function render() {
         $('review-amount').hidden = false;
       }
       if (c.kind === 'sendQtc') rows.push(['Recipient', fullAddress(String(c.to))]);
-      if (r.asset) {
+      if (r.curve) {
+        const curve = curveReviewRows(r.curve);
+        rows.push(...curve.rows);
+        $('review-amount').replaceChildren(
+          node('span', curve.amount, 'review-quantity'),
+          document.createTextNode(' '),
+          node('span', curve.unit, 'review-currency'),
+        );
+        $('review-amount').hidden = false;
+      }
+      // A curve review lists its own amounts: a buy's amount is QTC, not a token quantity.
+      if (r.asset && !r.curve) {
         rows.push(['Asset', assetName(r.asset)], ['Full asset ID', r.asset.id]);
         const amount = c.amount ?? offer?.amount;
         if (amount !== undefined)
@@ -1201,7 +1226,9 @@ async function render() {
                 c.kind === 'deployProgressiveV2' ||
                 c.kind === 'mintProgressive'
               ? 0n
-              : undefined;
+              : r.curve
+                ? BigInt(r.curve.funding)
+                : undefined;
       if (spent !== undefined) {
         const total =
           spent +
@@ -1219,6 +1246,8 @@ async function render() {
           ? 'Before signing, this extension requires matching, fresh ML-DSA attestations from both configured witnesses. These are operator claims, not consensus proofs. Network fees are estimates.'
           : c.kind === 'mintProgressive'
           ? 'This lot and its price come from fresh ML-DSA attestations by both configured witnesses. If someone mints this lot first, your transaction fails on chain: you pay the network fee and your priority tip, never the Qlyphs fee. Fees are estimates.'
+          : r.curve
+          ? curveWarning(r.curve)
           : 'Fees are estimates, not a guaranteed cap. Approval signs only this operation.';
       // A deploy can lose its fee to another claim of the symbol; a mint, to the cap.
       const notices = [
@@ -1226,10 +1255,11 @@ async function render() {
           ? raceWarning(c.symbol, r.fees.fee, r.notice?.pooled === true)
           : '',
         c.kind === 'mint' && r.notice?.lowSupply ? LOW_SUPPLY_WARNING : '',
+        ...(r.curve ? curveNotices(r.curve) : []),
       ].filter(Boolean);
       if (notices.length) {
         $('review-warning').textContent = notices.join(' ') + ' ' + $('review-warning').textContent;
-        if (r.notice) requestAnimationFrame(() => flash($('review-warning'), 'down'));
+        if (r.notice || r.curve) requestAnimationFrame(() => flash($('review-warning'), 'down'));
       }
       $('review-full').textContent = JSON.stringify(JSON.parse(json(r)), null, 2);
     } else {
@@ -1616,7 +1646,7 @@ function renderHistory(txs: Tx[]) {
           if (amount) side.append(node('strong', '−' + amount, 'activity-amount'));
           else if (cost !== undefined) side.append(node('strong', '−' + roughQtc(cost), 'activity-amount'));
           side.append(
-            node('span', status, 'status-chip' + (failed ? ' error' : confirmed ? ' success' : '')),
+            node('span', status, 'status-chip' + (failed ? ' error' : confirmed ? ' success' : ' pending')),
           );
           e.append(activityGlyph(tx), info, side);
           e.addEventListener('click', () => openTxSheet(tx.hash));
@@ -2285,8 +2315,12 @@ function paintTracker(txs: Tx[]) {
         : stage === 'approval'
           ? 'Confirm'
           : 'Sending';
+  // A curve trade names what it does (Buy tokens · 0.2 QTC), not a transfer to its pool.
+  const curve = !!tx && /^(buy|sell|claim|deploy)Curve$/.test(tx.label);
   $('tx-tracker-title').textContent =
-    amount && stage !== 'failed'
+    curve && labels[tx!.label]
+      ? labels[tx!.label] + (amount && stage !== 'failed' ? ` · ${amount}` : '')
+      : amount && stage !== 'failed'
       ? `${verb} ${amount}`
       : tx
         ? tx.label === 'inscribe'
@@ -2344,6 +2378,14 @@ function refreshBalances(force = false) {
     void balances(true).catch(() => undefined);
 }
 window.addEventListener('focus', () => refreshBalances(true));
+// The background saves its journal when a transaction is recorded or moves, an approval in its own
+// window included: follow it at once instead of at the next poll. Only the fact of a change is used.
+let journalWake: ReturnType<typeof setTimeout> | undefined;
+browser.storage.onChanged?.addListener((changes, area) => {
+  if (area !== 'local' || !Object.hasOwn(changes, 'wallet')) return;
+  clearTimeout(journalWake);
+  journalWake = setTimeout(() => refreshBalances(true), 300);
+});
 document.addEventListener('visibilitychange', () => refreshBalances(true));
 const assetAmounts = new Map<string, string>();
 /** Logos come from the background, already checked and turned into data: URLs. */
@@ -2783,7 +2825,7 @@ function valueOf(asset: Asset): string | undefined {
 /** A balance worth `now` QTC (planck), and `then` 24 hours ago at the same holdings, in dollars:
  * its value and its change, as wallets list holdings. The change also follows QTC's own price. */
 function dollarLine(now: bigint, then?: bigint) {
-  if (!showPrices || !qtcUsd || now <= 0n) return undefined;
+  if (!dollars() || !qtcUsd || now <= 0n) return undefined;
   const usd = qtcUsd.usd;
   const value = (Number(now) / 1e12) * usd;
   if (then === undefined) return { value: formatUsdValue(value) };
@@ -2798,7 +2840,7 @@ function dollarLine(now: bigint, then?: bigint) {
 /** The account's total in dollars now and 24 hours ago: its QTC and every token with a price,
  * at the same holdings. None without the QTC price. */
 function totalDollars(free: bigint, tokens: Asset[]) {
-  if (!showPrices || !qtcUsd) return undefined;
+  if (!dollars() || !qtcUsd) return undefined;
   const usd = qtcUsd.usd,
     usdThen = qtcUsd.change === null ? usd : usd / (1 + qtcUsd.change / 100);
   let now = Number(free) / 1e12,
@@ -2860,10 +2902,12 @@ let qtcUsd: QtcPrice | undefined;
 const qtcCharts = new Map<UsdRange, { at: number; points: [number, number][] }>();
 let qtcRange: UsdRange = '1D';
 const onMainnet = () => state?.network?.active === 'mainnet' || (!state?.network && MAINNET_BUILD);
-/** A QTC amount (planck) in dollars, when the price is known. On a test network it is the mainnet
- * price: the QTC page says test QTC have no value. */
+/** Whether amounts show in dollars: on mainnet, when the user keeps prices on. Test QTC have no
+ * value, so a test network shows QTC alone. */
+const dollars = () => showPrices && MAINNET_BUILD;
+/** A QTC amount (planck) in dollars, when the price is known and dollars show (dollars). */
 function usdOf(planck: bigint): string | undefined {
-  if (!showPrices || !qtcUsd) return undefined;
+  if (!dollars() || !qtcUsd) return undefined;
   return formatUsdValue((Number(planck) / 1e12) * qtcUsd.usd);
 }
 async function loadQtcPrice() {
@@ -2962,7 +3006,7 @@ function drawMarket(view: {
 function paintQtcMarket() {
   const chart = qtcCharts.get(qtcRange)?.points;
   const usd = qtcUsd?.usd ?? chart?.at(-1)?.[1];
-  if (!showPrices || usd === undefined) {
+  if (!dollars() || usd === undefined) {
     $('token-market').hidden = true;
     return;
   }
@@ -3003,7 +3047,7 @@ function paintMarket() {
   marketPrices.set(id, view.price);
   drawMarket({
     price: formatPrice(view.price),
-    usd: showPrices && qtcUsd ? '≈ ' + formatUsd((Number(view.price) / 1e12) * qtcUsd.usd) : '',
+    usd: dollars() && qtcUsd ? '≈ ' + formatUsd((Number(view.price) / 1e12) * qtcUsd.usd) : '',
     change: view.change,
     label: range === 'All' ? 'all trades' : range,
     points: view.points,
@@ -3119,6 +3163,9 @@ function paintToken() {
     ]);
   if (!native && asset) rows.push(['Asset ID', id]);
   if (token?.lots) rows.push(['Minted', `${token.lots.minted} / ${token.lots.total} lots`]);
+  if (token?.lots?.closed) rows.push(['Minting', TOKEN_LOTS_CLOSED_TEXT]);
+  const move = tokenMoves.get(id);
+  if (move && asset) rows.push(...moveRows(move, asset.definition.symbol, asset.definition.decimals));
   if (token?.holders) rows.push(['Holders', String(token.holders)]);
   if (asset && !native && !quark && !privateBalances) {
     const value = qtcValueOf(asset);
@@ -3140,7 +3187,7 @@ function paintToken() {
     : quark
       ? 'View Quark on Qlyphs '
       : 'View on Qlyphs ';
-  $<HTMLButtonElement>('token-send').disabled = !native && !asset;
+  $<HTMLButtonElement>('token-send').disabled = !native && (!asset || moveStopsSend(move));
 }
 $('token-send').addEventListener('click', () => openSend(shownToken, $('token-send')));
 onClick('token-receive', () => showReceive($('token-receive')));
@@ -3295,7 +3342,11 @@ function paintExplore() {
     box.replaceChildren(
       empty(
         query ? 'Nothing found' : 'Nothing to mint right now',
-        query ? 'Try another name, symbol or asset ID.' : 'Every lot of every token is minted.',
+        query
+          ? 'Try another name, symbol or asset ID.'
+          : catalogue.tokens.some((t) => t.lots?.closed)
+            ? TOKEN_LOTS_CLOSED_TEXT
+            : 'Every lot of every token is minted.',
         'search',
       ),
     );
@@ -3447,9 +3498,10 @@ function paintBalances() {
     ),
     ...tokens.map((a) => {
       const line = tokenDollars(a);
+      const move = tokenMoves.get(a.id);
       return assetRow(
         a.definition.symbol,
-        '',
+        move ? moveLabel(move) : '',
         formatBalance(BigInt(a.available), a.definition.decimals),
         a.id,
         formatUnits(BigInt(a.available), a.definition.decimals),
@@ -3458,6 +3510,7 @@ function paintBalances() {
       );
     }),
   );
+  $('tokens').append(...owedRows());
   $('asset-count').textContent = String(tokens.length + 1);
   if ($('token-panel').hasAttribute('open')) paintToken();
   if (v.more)
@@ -3746,6 +3799,49 @@ function openSend(id = 'qtc', trigger: HTMLElement = $('show-send')) {
   } else sendAssetDetails();
   openPanel('send-panel', trigger);
 }
+/* Lot tokens moving to the curve: each held token's stage, from both witnesses through the
+ * background (migration-stage.ts). Display only; every signature runs its own checks. */
+const tokenMoves = new Map<string, TokenMove>();
+let movesRequest = 0;
+async function loadMoves(held: Asset[]) {
+  const owner = state?.account?.owner;
+  const request = ++movesRequest;
+  const ids = held.map((a) => a.id).slice(0, 64);
+  const found = new Map<string, TokenMove>();
+  const owed = new Map<string, TokenMove>();
+  try {
+    for (let i = 0; i < ids.length; i += 8) {
+      const part = await call<Record<string, TokenMove>>('token-moves', { assets: ids.slice(i, i + 8).sort() });
+      for (const [id, move] of Object.entries(part)) found.set(id, move);
+    }
+    // A lot payment owed back is credited in the replacement even when nothing of the token is held.
+    for (const [id, move] of Object.entries(await call<Record<string, TokenMove>>('owed-moves')))
+      if (!ids.includes(id)) owed.set(id, move);
+  } catch {
+    return;
+  }
+  if (request !== movesRequest || state?.account?.owner !== owner) return;
+  const same = (a: Map<string, TokenMove>, b: Map<string, TokenMove>) =>
+    a.size === b.size && [...a].every(([id, m]) => JSON.stringify(b.get(id)) === JSON.stringify(m));
+  if (same(found, tokenMoves) && same(owed, owedMoves)) return;
+  tokenMoves.clear();
+  for (const [id, move] of found) tokenMoves.set(id, move);
+  owedMoves.clear();
+  for (const [id, move] of owed) owedMoves.set(id, move);
+  paintBalances();
+}
+/** Lot tokens this account no longer holds but receives tokens for, by id. */
+const owedMoves = new Map<string, TokenMove>();
+/** One line per lot token owed to this account and not held: its stage and what it receives. */
+function owedRows(): HTMLElement[] {
+  return [...owedMoves.values()].map((move) => {
+    const symbol = move.symbol ?? 'Lot token';
+    const rows = moveRows(move, symbol, move.decimals ?? 0);
+    const line = node('p', `${symbol} · ${moveLabel(move)}. ${rows.find(([k]) => k === 'You receive')?.[1] ?? ''}`, 'field-hint');
+    line.title = move.asset;
+    return line;
+  });
+}
 async function balances(quiet = false) {
   if (!state?.account) return;
   if (backgroundNeedsUpdate())
@@ -3777,6 +3873,7 @@ async function balances(quiet = false) {
     void loadCollections();
     void loadQtcPrice();
     void loadHeldTrades(v.assets.filter((a) => BigInt(a.available) > 0n && !isQlyph(a)));
+    void loadMoves(v.assets.filter((a) => BigInt(a.available) > 0n && !isQlyph(a)));
     if (!catalogue) void showExplore();
   } catch (e) {
     if (request !== balanceRequest || state?.account?.owner !== owner) return;
@@ -4332,6 +4429,11 @@ form('unlock-form', async () => {
   watchOnly = false;
   await render();
   if (!requestId && state?.unlocked) await balances();
+  else if (state?.unlocked && adoptGenesis) {
+    // A request window checks no balances: show the reset test chain again, now with its button.
+    message('Network configuration changed; reconnect explicitly', true);
+    await inspectConnection();
+  }
   if (state?.unlockSetup) $('password').focus({ preventScroll: true });
 });
 click('acknowledge', async () => {
@@ -4370,6 +4472,21 @@ $('reload-extension').addEventListener('click', () => {
   browser.runtime.reload?.();
 });
 let networkInspection = 0;
+click('adopt-network', async () => {
+  const genesis = adoptGenesis;
+  if (!genesis) return;
+  // Two clicks: the first says what happens, the second does it.
+  if (!adoptArmed) {
+    adoptArmed = true;
+    $('adopt-network').textContent = 'Confirm: clear the old chain\u2019s activity';
+    return;
+  }
+  adoptArmed = false;
+  await call('network-adopt', { genesis });
+  $('adopt-network-box').hidden = true;
+  await balances();
+  message('This wallet now uses the current test network.', false, true);
+});
 $('inspect-network').addEventListener('click', async () => {
   const expanded = $('connection-details').hidden;
   $('connection-details').hidden = !expanded;
@@ -4394,15 +4511,23 @@ async function inspectConnection(recover = false) {
       ? 'The network now matches. Use Retry connection to reload your balances.'
       : differentChain
         ? MAINNET_BUILD ? 'The services report a different chain. Sending stays paused until they serve Quantus mainnet again.'
-          : TESTNET
-            ? 'The services report a different test chain. Sending stays paused until they serve the saved one again.'
+          : PUBLIC_TESTNET
+            ? 'The services report a different test chain. Sending stays paused until they serve the saved one again, or until you use this one.'
             : 'This is a different development chain. Restart the original local chain to use this wallet’s balances.'
         : 'The chain matches, but its runtime, activation or network format differs. Restore the saved configuration before sending.';
     $('message').textContent = matches
       ? 'The saved network is available again.'
       : differentChain
-        ? MAINNET_BUILD || TESTNET ? 'A different network is connected. Sending is paused.' : 'A different development network is running. Sending is paused.'
+        ? MAINNET_BUILD || PUBLIC_TESTNET ? 'A different network is connected. Sending is paused.' : 'A different development network is running. Sending is paused.'
         : 'The network configuration has changed. Sending is paused.';
+    // A reset test network: the owner may move the wallet onto the chain it reports now.
+    adoptGenesis = PUBLIC_TESTNET && !matches && differentChain && saved ? current.genesis : null;
+    $('adopt-network-box').hidden = adoptGenesis === null;
+    $('adopt-network').textContent = 'Use this test network';
+    $('adopt-network').hidden = !state?.unlocked;
+    $('adopt-network-hint').textContent = state?.unlocked
+      ? 'This test network was reset onto a new chain. Use it to keep this wallet: activity from the old chain is cleared, your account and recovery phrase stay the same.'
+      : 'This test network was reset onto a new chain. Unlock your wallet below to move it there: your account and recovery phrase stay the same.';
     pairs('connection-values', [
       ['Saved genesis', saved?.genesis ?? 'Not configured'],
       ['Connected genesis', current.genesis],
@@ -5170,15 +5295,6 @@ for (const mode of ['sidebar', 'popup'])
   });
 /** The network switch (switchable builds): in Settings, on the welcome screen and next to a
  * connection error, so a wallet is never stuck on a network it cannot reach. */
-/** Test networks stay out of the way until asked for, as other wallets do. Per browser. */
-const SHOW_TEST_KEY = 'qlyphs.showTestNetworks';
-let showTestNetworks = (() => {
-  try {
-    return localStorage.getItem(SHOW_TEST_KEY) === '1';
-  } catch {
-    return false;
-  }
-})();
 $('show-tx-details').setAttribute('aria-checked', String(showDetails));
 $('show-tx-details').addEventListener('click', () => {
   showDetails = !showDetails;
@@ -5238,15 +5354,6 @@ onClick('confirm-clear-activity', async () => {
   seenActivity.clear();
   message(removed ? `Cleared ${removed} operation${removed === 1 ? '' : 's'}.` : 'Nothing to clear.', false, true);
   await balances(true);
-});
-$('show-test-networks').addEventListener('click', () => {
-  showTestNetworks = !showTestNetworks;
-  try {
-    localStorage.setItem(SHOW_TEST_KEY, showTestNetworks ? '1' : '0');
-  } catch {
-    // Not remembered: the choice holds for this page.
-  }
-  syncNetworkSwitch();
 });
 function paintEndpoints() {
   const e = state?.endpoints;
@@ -5350,17 +5457,25 @@ $('reset-endpoints').addEventListener('click', () => saveEndpoints(null, $('rese
 function syncNetworkSwitch() {
   const switchable = !!state?.network?.switchable;
   $('network-choices').hidden = !switchable;
-  const testActive = state?.network?.active === 'development';
-  $('choice-test-network').hidden = !showTestNetworks && !testActive;
-  $('show-test-networks').setAttribute('aria-checked', String(showTestNetworks || testActive));
-  $<HTMLButtonElement>('show-test-networks').disabled = testActive;
+  const active = state?.network?.active;
+  // Once a wallet exists, the pill in the header switches networks in one click. Before that the
+  // welcome stays on getting started: the wallet is the same on both networks.
+  const pill = $<HTMLButtonElement>('network-toggle');
+  pill.hidden = !switchable || !active || !state?.account;
+  if (active) {
+    const other = active === 'mainnet' ? 'development' : 'mainnet';
+    pill.dataset.net = active;
+    pill.dataset.switchTo = other;
+    $('network-toggle-name').textContent = active === 'mainnet' ? 'Mainnet' : TESTNET ? 'Testnet' : 'Devnet';
+    pill.setAttribute('aria-label', `Network: ${active === 'mainnet' ? 'Mainnet' : TESTNET ? 'Testnet' : 'Devnet'}. Switch to ${other === 'mainnet' ? 'Mainnet' : TESTNET ? 'Testnet' : 'Devnet'}`);
+    pill.title = pill.getAttribute('aria-label')!;
+    pill.disabled = busy;
+  }
   paintEndpoints();
   for (const label of document.querySelectorAll<HTMLElement>('[data-network-name]'))
     label.textContent =
       state?.network?.active === 'mainnet' ? 'Quantus Mainnet' : TESTNET ? 'Quantus Testnet' : 'Quantus Devnet';
-  // Outside Settings the test network is offered only once test networks are shown.
-  for (const group of document.querySelectorAll<HTMLElement>('[data-network-switch]'))
-    group.hidden = !switchable || (!showTestNetworks && !testActive);
+  for (const group of document.querySelectorAll<HTMLElement>('[data-network-switch]')) group.hidden = !switchable;
   $('network-value').textContent =
     state?.network?.active === 'mainnet' ? 'Mainnet' : TESTNET ? 'Testnet' : 'Development';
   for (const button of document.querySelectorAll<HTMLButtonElement>('[data-switch-network]')) {
@@ -5368,28 +5483,34 @@ function syncNetworkSwitch() {
     button.disabled = busy;
   }
 }
+/** Moves the wallet to `name`: same wallet and accounts, other endpoints. */
+function switchTo(name: 'mainnet' | 'development', button: HTMLButtonElement) {
+  if (state?.network?.active === name) return;
+  // Busy for the whole switch: the status polls pause, so the page never paints the wallet
+  // half-way (no account while the background moves to the other network's pin).
+  void task(async () => {
+    message(
+      `Switching to ${name === 'mainnet' ? 'Quantus mainnet' : TESTNET ? 'the test network' : 'the development network'}…`,
+      false,
+      true,
+    );
+    try {
+      await call('switch-network', { network: name });
+    } catch (error) {
+      message(uiError(error), true);
+      return;
+    }
+    await followNetwork(name);
+    message(`Now on ${name === 'mainnet' ? 'Quantus mainnet' : TESTNET ? 'the test network' : 'the development network'}.`, false, true);
+  }, button);
+}
 for (const button of document.querySelectorAll<HTMLButtonElement>('[data-switch-network]'))
-  button.addEventListener('click', () => {
-    const name = button.dataset.switchNetwork as 'mainnet' | 'development';
-    if (state?.network?.active === name) return;
-    // Busy for the whole switch: the status polls pause, so the page never paints the wallet
-    // half-way (no account while the background moves to the other network's pin).
-    void task(async () => {
-      message(
-        `Switching to ${name === 'mainnet' ? 'Quantus mainnet' : TESTNET ? 'the test network' : 'the development network'}…`,
-        false,
-        true,
-      );
-      try {
-        await call('switch-network', { network: name });
-      } catch (error) {
-        message(uiError(error), true);
-        return;
-      }
-      await followNetwork(name);
-      message(`Now on ${name === 'mainnet' ? 'Quantus mainnet' : TESTNET ? 'the test network' : 'the development network'}.`, false, true);
-    }, button);
-  });
+  button.addEventListener('click', () => switchTo(button.dataset.switchNetwork as 'mainnet' | 'development', button));
+$<HTMLButtonElement>('network-toggle').addEventListener('click', () => {
+  const pill = $<HTMLButtonElement>('network-toggle');
+  const to = pill.dataset.switchTo;
+  if (to === 'mainnet' || to === 'development') switchTo(to, pill);
+});
 click('manage-passkey', () => openWalletTab('settings'));
 async function usePasskey(enroll: boolean) {
   if (surface !== 'tab') {

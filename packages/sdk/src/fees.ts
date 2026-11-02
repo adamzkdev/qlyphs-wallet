@@ -88,12 +88,18 @@ export type {
 /** A tag 13 FEE_RATE operation: the operator posts `rate` from block `effective`. */
 export type FeeRateOp = Extract<Operation, { kind: 'feeRate' }>;
 /** How rate-derived fees are priced: at an on-chain rate (QTC base units per USD, a bigint or a
- * canonical decimal string such as PublicFeeGrid.rate), or at the legacy fixed fees of a network
- * that reads them. */
-export type FeeScheduleInput = { rate: bigint | string } | { legacy: true };
+ * canonical decimal string such as PublicFeeGrid.rate), at the legacy fixed fees of a network
+ * that reads them, or at the fixed fees a network sets in place of the rate
+ * (PublicFeeSchedule.fixed), in QTC base units. */
+export type FeeScheduleInput =
+  | { rate: bigint | string }
+  | { legacy: true }
+  | { fixed: { deploy: bigint | string; inscribe: bigint | string } };
 /** The schedule argument of qlyphsFee for a fee schedule read (indexer.schedule()): its current
- * rate, the legacy fees, or null while rate-derived fees are not active on that network. */
+ * rate, its fixed fees, the legacy fees, or null while rate-derived fees are not active on that
+ * network. */
 export function scheduleBasis(view: PublicFeeSchedule): FeeScheduleInput | null {
+  if (view.fixed && view.fees) return { fixed: { deploy: view.fees.deploy, inscribe: view.fees.inscribe } };
   if (view.mode === 'schedule' && view.current) return { rate: view.current.rate };
   return view.mode === 'legacy' ? { legacy: true } : null;
 }
@@ -128,10 +134,18 @@ export function hasSaleFee(offer: Pick<SellOffer, 'price' | 'fee' | 'feeTo'>): b
 function request(message: string): never {
   throw new QlyphsError('INVALID_REQUEST', message, 'not-submitted');
 }
+/** A fixed fee of `kind`: at least the existential deposit, at most the legacy fee of its kind. */
+function fixedAmount(value: unknown, kind: 'deploy' | 'inscribe'): bigint {
+  let n: unknown = value;
+  if (typeof n === 'string' && /^[1-9]\d{0,20}$/.test(n)) n = BigInt(n);
+  if (typeof n !== 'bigint' || n < ED || n > (kind === 'inscribe' ? LEGACY_INSCRIBE_FEE : LEGACY_DEPLOY_FEE))
+    request('Invalid fixed fee');
+  return n;
+}
 function scheduleRate(schedule: FeeScheduleInput): bigint | null {
   const v = schedule as Record<string, unknown> | null;
   if (!v || typeof v !== 'object' || Object.keys(v).length !== 1) request('Invalid fee schedule');
-  if (v.legacy === true) return null;
+  if (v.legacy === true || 'fixed' in v) return null;
   let rate: unknown = v.rate;
   if (typeof rate === 'string' && /^[1-9]\d{0,38}$/.test(rate)) rate = BigInt(rate);
   if (typeof rate !== 'bigint' || !checkRate(rate)) request('Invalid fee rate');
@@ -153,7 +167,14 @@ export function qlyphsFee(
     // No Qlyphs client signs a blocked deploy at any height, so it has no fee to show.
     if ('symbol' in c && symbolClass(c.symbol) === 'blocked')
       request('This ticker is reserved and cannot be deployed.');
-    return rate === null ? legacyFee(c.kind) : fee(parseCommand(c) as Operation, rate);
+    if (rate !== null) return fee(parseCommand(c) as Operation, rate);
+    if ('fixed' in schedule) {
+      const fixed = (schedule as { fixed: unknown }).fixed as Record<string, unknown> | null;
+      if (!fixed || typeof fixed !== 'object') request('Invalid fee schedule');
+      const kind = c.kind === 'inscribe' ? 'inscribe' : 'deploy';
+      return fixedAmount(fixed![kind], kind);
+    }
+    return legacyFee(c.kind);
   }
   switch (c.kind) {
     case 'mint':

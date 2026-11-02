@@ -6,6 +6,7 @@ import type {
   MintSessionTerms,
 } from '../../../packages/provider/src/mint-session.ts';
 import { formatUnits } from '../../../packages/native/src/commands.ts';
+import { LOT_OWED_BACK_TEXT, LOTS_CLOSED_TEXT } from './lot-closure-copy.ts';
 import { formatEta } from './tx-progress.ts';
 import type { ChainHeights } from './tx-progress.ts';
 
@@ -60,7 +61,8 @@ export type MintEndReason =
   | 'unverified'
   | 'insufficient-funds'
   | 'unavailable'
-  | 'capacity';
+  | 'capacity'
+  | 'rules-change';
 const REASONS: readonly string[] = [
   'completed',
   'stopped',
@@ -88,6 +90,7 @@ const REASONS: readonly string[] = [
   'insufficient-funds',
   'unavailable',
   'capacity',
+  'rules-change',
 ];
 
 /** What the review window shows and the approval digest binds. */
@@ -128,6 +131,10 @@ export interface MintSessionView extends MintSessionSnapshot {
   readonly horizon: number | null;
   /** Chain heights the wallet last observed, for time estimates. */
   readonly chain: ChainHeights | null;
+  /** Set once the session saw that v2 minting closed for its token: `owed` is the lot price, in QTC
+   * base units, of the verified payments the chain records as owed back to this account ('0' when
+   * none). Null otherwise. */
+  readonly lotsClosed: { readonly owed: string } | null;
 }
 
 /** The `status.mintSession` summary that the wallet's tracker shows. */
@@ -174,6 +181,7 @@ const VIEW_KEYS = [
   'payments',
   'horizon',
   'chain',
+  'lotsClosed',
 ] as const;
 const MAX_PAYMENTS = 35;
 const STATUSES: readonly string[] = [
@@ -251,6 +259,15 @@ export function parseMintSessionView(value: unknown): MintSessionView {
   const c = v.chain as Record<string, unknown> | null;
   if (c !== null && (typeof c !== 'object' || !time(c.head) || !time(c.finalized) || !time(c.at)))
     fail();
+  const closed = v.lotsClosed as Record<string, unknown> | null;
+  if (
+    closed !== null &&
+    (typeof closed !== 'object' ||
+      Object.keys(closed).length !== 1 ||
+      typeof closed.owed !== 'string' ||
+      !/^(0|[1-9]\d{0,38})$/.test(closed.owed))
+  )
+    fail();
   return Object.freeze({
     ...snapshot,
     reason: reason as MintEndReason | null,
@@ -265,6 +282,7 @@ export function parseMintSessionView(value: unknown): MintSessionView {
       c === null
         ? null
         : Object.freeze({ head: c.head as number, finalized: c.finalized as number, at: c.at as number }),
+    lotsClosed: closed === null ? null : Object.freeze({ owed: closed.owed as string }),
   });
 }
 
@@ -567,6 +585,10 @@ export function endReasonText(view: MintSessionView, clock: Clock = defaultTime)
       return 'Stopped: the network or the witnesses did not answer in time.';
     case 'capacity':
       return 'Stopped: wallet history is full.';
+    case 'rules-change':
+      if (view.lotsClosed)
+        return view.lotsClosed.owed === '0' ? LOTS_CLOSED_TEXT : LOT_OWED_BACK_TEXT;
+      return 'Stopped: the network’s rules change within the next 256 blocks, and this wallet signs no lot that could land after the change.';
     default:
       return 'Signing stopped.';
   }

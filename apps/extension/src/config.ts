@@ -32,6 +32,7 @@ declare const QLYPHS_VERSION: string;
 declare const QLYPHS_NETWORKS: Readonly<Record<NetworkName, NetworkEndpoints>> | null | undefined;
 declare const QLYPHS_CUSTOM_ENDPOINTS: boolean | undefined;
 declare const QLYPHS_SOLANA_VAULT: boolean | undefined;
+declare const QLYPHS_PUBLIC_TESTNET: boolean | undefined;
 
 const NETWORKS = typeof QLYPHS_NETWORKS === 'undefined' ? null : QLYPHS_NETWORKS;
 /** Both networks are compiled in: the user can switch between them in Settings. */
@@ -40,6 +41,10 @@ if (SWITCHABLE) shareWallet([NETWORKS!.mainnet.profile, NETWORKS!.development.pr
 /** A switchable build whose development network is a public test network: same profile and wallet
  * storage as development, named "Testnet" to the user. */
 export const TESTNET = SWITCHABLE && NETWORKS!.development.testnet === true;
+/** Any build whose development network is a public test network: a switchable Testnet build, or a
+ * Qlyphs Keys testnet release (one network, flagged at build time). */
+export const PUBLIC_TESTNET =
+  TESTNET || (typeof QLYPHS_PUBLIC_TESTNET === 'boolean' && QLYPHS_PUBLIC_TESTNET);
 /** A development build: its test network runs on this machine, so custom endpoints may too. */
 export const LOCAL_NETWORK = !TESTNET;
 /** The user may set endpoints (Settings → Network): development builds only, the one kind whose CSP

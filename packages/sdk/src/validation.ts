@@ -7,6 +7,7 @@ import {
   GENESIS_GRID_INDEX,
   LEGACY_DEPLOY_FEE,
   LEGACY_INSCRIBE_FEE,
+  ED,
   checkRate,
   feeAt,
 } from '../../native/src/fee-schedule.ts';
@@ -167,6 +168,7 @@ export function status(value: unknown, expectedGenesis?: string): IndexerStatus 
       ? {}
       : { progressiveV2: progressiveActivation(s.progressiveV2) }),
     ...(s.feeSchedule === undefined ? {} : { feeSchedule: progressiveActivation(s.feeSchedule) }),
+    ...(s.curveV3 === undefined ? {} : { curveV3: progressiveActivation(s.curveV3) }),
     ...(s.pqWitnessesConfigured === undefined
       ? {}
       : { pqWitnessesConfigured: flag(s.pqWitnessesConfigured) }),
@@ -228,10 +230,26 @@ export function assetDefinition(value: unknown): PublicAsset['definition'] {
       policy: v.policy,
     };
   }
+  if (v.policy === 'curve-v3') {
+    // A curve token (progressive-mint-v3): 6 decimals, a fixed 1,000,000,000 supply, minted only by
+    // its curve.
+    exactKeys(v, ['kind', 'symbol', 'decimals', 'cap', 'limit', 'policy']);
+    if (
+      v.kind !== 'deploy' ||
+      typeof v.symbol !== 'string' ||
+      !SYMBOL.test(v.symbol) ||
+      v.decimals !== 6 ||
+      v.cap !== CURVE_SUPPLY ||
+      v.limit !== '0'
+    )
+      invalid();
+    return { kind: 'deploy', symbol: v.symbol, decimals: 6, cap: CURVE_SUPPLY, limit: '0', policy: 'curve-v3' };
+  }
   const definition = command(v);
   if (definition.kind !== 'deploy') invalid();
   return definition;
 }
+const CURVE_SUPPLY = '1000000000000000';
 export function asset(value: unknown): PublicAsset {
   const v = object(value),
     definition = assetDefinition(v.definition),
@@ -244,6 +262,7 @@ export function asset(value: unknown): PublicAsset {
     (BigInt(minted) > BigInt(definition.cap) || BigInt(minted) % BigInt(definition.limit) !== 0n)
   )
     invalid();
+  if (definition.policy === 'curve-v3' && BigInt(minted) > BigInt(definition.cap)) invalid();
   return { id: id(v.id, 40), creator: id(v.creator), definition, minted };
 }
 const SYMBOL = /^[A-Z0-9]{1,12}$/;
@@ -408,7 +427,15 @@ export function receipt(value: unknown, expectedHash: string): TransactionReceip
   )
     invalid();
   const verdict = v.verdict === null ? null : text(v.verdict, 2048);
-  if (verdict !== null && verdict !== 'accepted' && !verdict.startsWith('rejected: ')) invalid();
+  // Three forms: `accepted`, `accepted; <note>` (accepted with a note, such as a token created
+  // while its first buy was refused) and `rejected: <reason>`.
+  if (
+    verdict !== null &&
+    verdict !== 'accepted' &&
+    !(verdict.startsWith('accepted; ') && verdict.length > 'accepted; '.length) &&
+    !verdict.startsWith('rejected: ')
+  )
+    invalid();
   const nativeSuccess = v.nativeSuccess === null ? null : flag(v.nativeSuccess);
   const seen = v.status === 'included' || v.status === 'finalized';
   if (seen && (v.height === undefined || nativeSuccess === null)) invalid();
@@ -457,6 +484,7 @@ export function feeSchedule(value: unknown): PublicFeeSchedule {
     'frozen',
     'fees',
     'pendingFees',
+    ...('fixed' in v ? ['fixed'] : []),
   ]);
   if (v.mode !== 'schedule' && v.mode !== 'legacy' && v.mode !== 'inactive') invalid();
   const mode = v.mode;
@@ -475,21 +503,35 @@ export function feeSchedule(value: unknown): PublicFeeSchedule {
   };
   const same = (a: Record<string, string> | null, b: Record<string, string> | null) =>
     a === null || b === null ? a === b : Object.keys(b).every((k) => a[k] === b[k]);
+  // `fixed`: the curve's fixed fees price creations instead of the current rate, on a ledger with
+  // a schedule (CurveV3Rules.fees). Only ever present as true, and only beside a schedule.
+  if ('fixed' in v && (v.fixed !== true || mode !== 'schedule')) invalid();
+  const fixedRate = v.fixed === true;
+  // Without a schedule the fees are fixed: the legacy ones, or a curve network's own fixed fees,
+  // which are at least the existential deposit and at most the legacy fee of their kind. The curve's
+  // fixed fees beside a schedule keep the same bounds.
+  const fixed =
+    (mode === 'legacy' || fixedRate) &&
+    fees !== null &&
+    fees.mint === String(MINT_FEE) &&
+    BigInt(fees.deploy) >= ED &&
+    BigInt(fees.deploy) <= LEGACY_DEPLOY_FEE &&
+    BigInt(fees.inscribe) >= ED &&
+    BigInt(fees.inscribe) <= LEGACY_INSCRIBE_FEE;
   const expected =
-    mode === 'schedule' && current
+    mode === 'schedule' && current && !fixedRate
       ? { ...at(current), mint: String(MINT_FEE) }
-      : mode === 'legacy'
-        ? {
-            deploy: String(LEGACY_DEPLOY_FEE),
-            inscribe: String(LEGACY_INSCRIBE_FEE),
-            mint: String(MINT_FEE),
-          }
+      : mode === 'legacy' || fixedRate
+        ? // Fees outside those bounds, or none at all, match nothing.
+          fixed
+          ? fees
+          : { deploy: '' }
         : null;
   if (
     (mode === 'schedule') !== (current !== null) ||
     (current === null && (previous !== null || pending !== null || frozen)) ||
     !same(fees, expected) ||
-    !same(pendingFees, pending ? at(pending) : null)
+    !same(pendingFees, pending && !fixedRate ? at(pending) : null)
   )
     invalid();
   const from = v.from === null ? null : integer(v.from);
@@ -504,6 +546,7 @@ export function feeSchedule(value: unknown): PublicFeeSchedule {
     frozen,
     fees,
     pendingFees,
+    ...(fixedRate ? { fixed: true as const } : {}),
   };
 }
 export function submission(value: unknown): SubmittedTransaction {

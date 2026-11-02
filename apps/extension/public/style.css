@@ -2172,6 +2172,20 @@
   .status-chip.error {
     color: var(--danger);
   }
+  /* Waiting for its block: the status breathes with the arc around its glyph. */
+  .status-chip.pending {
+    animation: chip-wait 1.4s ease-in-out infinite;
+  }
+  @keyframes chip-wait {
+    50% {
+      opacity: 0.45;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .status-chip.pending {
+      animation: none;
+    }
+  }
   /* While an operation waits for its block, a short arc runs around its glyph. */
   .activity-icon.pending {
     position: relative;

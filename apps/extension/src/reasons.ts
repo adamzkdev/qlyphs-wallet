@@ -10,6 +10,43 @@ import {
 import { FEES_UNVERIFIED_ERROR } from './fee-copy.ts';
 import { VAULT_MODULE_ERROR } from './vault.ts';
 import { WRONG_NETWORK_ERROR } from './profile.ts';
+import { LEDGER_UNVERIFIED_ERROR } from './curve-network.ts';
+import {
+  AT_CAPACITY_BUY,
+  AT_CAPACITY_CREATE,
+  CURVE_OFF_ERROR,
+  CURVE_SEQUENCE_ERROR,
+  CURVE_UNVERIFIED_ERROR,
+  PILOT_DEPLOYER,
+  PILOT_POOL_FULL,
+  PILOT_TOTAL_FULL,
+  PILOT_TOTAL_UNVERIFIED,
+  SETTLEMENT_BUSY_CLAIM,
+  SETTLEMENT_BUSY_FUNDING,
+  SETTLEMENT_BUSY_SELL,
+} from './curve.ts';
+import {
+  AT_CAPACITY_OFFER,
+  CURVE_NOT_OPEN,
+  CURVE_TOKEN_OFFER,
+  LEGACY_CREATION_CLOSED,
+  LOTS_PAUSED,
+  REVIEW_BEFORE_CHANGE,
+} from './curve-start.ts';
+import { HOLDINGS_FULL_TEXT, HOLDINGS_UNVERIFIED_TEXT } from './holdings-line.ts';
+import {
+  LOT_TOKEN_CLOSING,
+  LOT_TOKEN_FROZEN,
+  LOT_TOKEN_RETIRED,
+  MIGRATE_NOT_SIGNED,
+  MOVE_UNVERIFIED,
+  REPLACEMENT_BUY_NOT_OPEN,
+  REPLACEMENT_CLAIM_HELD,
+  REPLACEMENT_NOT_OPEN,
+  SYMBOL_KEPT,
+} from './migration-copy.ts';
+import { FIRST_BUY_TOO_SMALL } from '../../../packages/native/src/commands.ts';
+import { LOTS_CLOSED } from '../../../packages/native/src/protocol.ts';
 import { QlyphsError, reasonText } from '../../../packages/provider/src/index.ts';
 import type { FailureReason } from '../../../packages/provider/src/index.ts';
 
@@ -127,6 +164,51 @@ const BY_MESSAGE: Readonly<Record<string, FailureReason>> = {
   'SDK signature output failed validation': 'signing-failed',
   'Bundled signing module could not be loaded': 'signing-failed',
   [VAULT_MODULE_ERROR]: 'signing-failed',
+  // Curve trades, checked against the attested state (curve.ts).
+  'The minimum is above what this buy receives now': 'price-moved',
+  'The minimum is above what this sell pays now': 'price-moved',
+  [CURVE_SEQUENCE_ERROR]: 'state-changed',
+  'The trade deadline is outside the next few blocks. Review it again.': 'state-changed',
+  'A buy is at least 0.01 QTC': 'amount-out-of-range',
+  'A sell is at least 0.01 QTC': 'amount-out-of-range',
+  'This sell pays out less than 0.001 QTC': 'amount-out-of-range',
+  'This buy is larger than what is left on the curve': 'amount-out-of-range',
+  'The first buy is above the 2 % creator limit': 'amount-out-of-range',
+  [FIRST_BUY_TOO_SMALL]: 'amount-out-of-range',
+  'Insufficient available tokens': 'insufficient-tokens',
+  'The curve is complete': 'trading-closed',
+  'Trading on this token is halted': 'trading-closed',
+  'This is not a curve token': 'trading-closed',
+  'This token has another pool': 'trading-closed',
+  [CURVE_OFF_ERROR]: 'not-available',
+  [SETTLEMENT_BUSY_FUNDING]: 'payouts-busy',
+  [SETTLEMENT_BUSY_SELL]: 'payouts-busy',
+  [SETTLEMENT_BUSY_CLAIM]: 'payouts-busy',
+  [AT_CAPACITY_BUY]: 'at-capacity',
+  [AT_CAPACITY_CREATE]: 'at-capacity',
+  // A curve that starts on a ledger with history (curve-start.ts), and its pilot (curve.ts).
+  [CURVE_NOT_OPEN]: 'not-available',
+  [LEGACY_CREATION_CLOSED]: 'not-available',
+  [LOTS_PAUSED]: 'not-available',
+  [LOTS_CLOSED]: 'not-available',
+  [REVIEW_BEFORE_CHANGE]: 'state-changed',
+  [CURVE_TOKEN_OFFER]: 'trading-closed',
+  [AT_CAPACITY_OFFER]: 'at-capacity',
+  [HOLDINGS_FULL_TEXT]: 'at-capacity',
+  [HOLDINGS_UNVERIFIED_TEXT]: 'witness-unavailable',
+  [PILOT_DEPLOYER]: 'not-available',
+  [PILOT_POOL_FULL]: 'at-capacity',
+  [PILOT_TOTAL_FULL]: 'at-capacity',
+  [PILOT_TOTAL_UNVERIFIED]: 'witness-unavailable',
+  // Lot tokens moving to the curve (migration-checks.ts).
+  [LOT_TOKEN_CLOSING]: 'trading-closed',
+  [LOT_TOKEN_FROZEN]: 'trading-closed',
+  [LOT_TOKEN_RETIRED]: 'trading-closed',
+  [REPLACEMENT_NOT_OPEN]: 'trading-closed',
+  [REPLACEMENT_BUY_NOT_OPEN]: 'trading-closed',
+  [REPLACEMENT_CLAIM_HELD]: 'trading-closed',
+  [SYMBOL_KEPT]: 'not-available',
+  [MIGRATE_NOT_SIGNED]: 'not-available',
   // Funds and fees.
   [BUY_FUNDS_ERROR]: 'insufficient-funds',
   [SEND_FUNDS_ERROR]: 'insufficient-funds',
@@ -161,6 +243,13 @@ const PATTERNS: readonly (readonly [RegExp, FailureReason])[] = [
  * followed, because the background rethrows a refusal with its user wording and keeps the original
  * as `cause`. The message itself never leaves the wallet: only the code does.
  */
+/** Wrappers whose cause names the failure when the wallet knows it, and this reason otherwise. */
+const WHEN_NO_CAUSE: Readonly<Record<string, FailureReason>> = {
+  [MOVE_UNVERIFIED]: 'witness-unavailable',
+  [CURVE_UNVERIFIED_ERROR]: 'witness-unavailable',
+  [LEDGER_UNVERIFIED_ERROR]: 'witness-unavailable',
+};
+
 export function reasonOf(error: unknown): FailureReason | undefined {
   for (let e = error, depth = 0; e && depth < 4; e = (e as { cause?: unknown }).cause, depth++) {
     if (e instanceof QlyphsError && e.reason) return e.reason;
@@ -176,6 +265,8 @@ export function reasonOf(error: unknown): FailureReason | undefined {
     // messages. Other TypeErrors are bugs, not the network, and get no reason.
     if (e instanceof TypeError && FETCH_FAILURES.has(e.message)) return 'unreachable';
   }
+  for (let e = error, depth = 0; e instanceof Error && depth < 4; e = e.cause, depth++)
+    if (Object.hasOwn(WHEN_NO_CAUSE, e.message)) return WHEN_NO_CAUSE[e.message];
   return undefined;
 }
 

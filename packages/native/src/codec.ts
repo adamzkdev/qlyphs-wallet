@@ -13,9 +13,10 @@ export const MAX_PAYLOAD = 1024;
 export const MAX_BATCH_CALLS = 3;
 /** Tags 4..8 are RESERVED for the planned launchpad/AMM (docs/native/LAUNCHPAD-AMM.md: planned,
  * not part of the protocol). Tag 15 is reserved for a later name commit, so that a symbol can be
- * claimed without exposing it in the transaction pool first. A payload carrying a reserved tag is
- * rejected, never interpreted. */
-export const RESERVED_TAGS: readonly number[] = [4, 5, 6, 7, 8, 15];
+ * claimed without exposing it in the transaction pool first. Tags 20 and 21 were used by a withdrawn
+ * draft and are never given another meaning. A payload carrying a reserved tag is rejected, never
+ * interpreted. */
+export const RESERVED_TAGS: readonly number[] = [4, 5, 6, 7, 8, 15, 20, 21];
 export const ZERO = '0x' + '00'.repeat(32);
 /** Genesis hash of Quantus mainnet. Kept here so that the fee rules can tell mainnet apart without
  * depending on the reducer. */
@@ -35,6 +36,20 @@ export const FEE_ADMIN_ACTIONS = ['cancel', 'freeze', 'setOperator', 'setGuardia
  * which this protocol does not include yet. */
 export const PROGRESSIVE_DEPLOY_TAG = 11;
 export const PROGRESSIVE_DEPLOY_V2_TAG = 12;
+/** progressive-mint-v3 (docs/native/PROGRESSIVE-MINT-V3.md), tags 16 to 19: each read only where
+ * the caller has activated the curve, else it stays an unknown operation. */
+export const CURVE_DEPLOY_TAG = 16;
+export const CURVE_BUY_TAG = 17;
+export const CURVE_SELL_TAG = 18;
+export const CURVE_CLAIM_TAG = 19;
+/** MIGRATE (tag 22): the distribution of a replacement
+ * asset to the holders of the retired asset it replaces. Read only where the caller has reached the
+ * retirement height, else it stays an unknown operation. Action 0 commits the distribution, 1
+ * allocates part of it, 2 restarts it under a new stream generation, 3 corrects its commitment. */
+export const MIGRATE_TAG = 22;
+/** At most this many allocations in one MIGRATE payload: 19 entries of 48 bytes, with the stream
+ * generation, keep it within MAX_PAYLOAD. */
+export const MAX_ALLOC_ENTRIES = 19;
 /** INSCRIBE (tag 9, docs/native/INSCRIPTIONS.md §2): an ASCII media type of 3..64 bytes. */
 export const INSCRIPTION_CONTENT_TYPE = /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/;
 export const MIN_CONTENT_TYPE_BYTES = 3;
@@ -66,7 +81,41 @@ export type Operation =
   /* Fee schedule governance, tag 13: the operator posts a rate (QTC base units per USD) that
    * applies from block `effective`. */
   | { kind: 'feeRate'; effective: number; rate: bigint }
-  | FeeAdminOp;
+  | FeeAdminOp
+  /* progressive-mint-v3, tags 16 to 19. A buy's amount, and a DEPLOY's first buy `buy` (0 for none,
+   * with minOut and deadline 0), are the gross QTC sent to the pool: the 1 % fee comes out of it.
+   * Amounts are base units; `deadline` is the last block the trade may be included in. */
+  | { kind: 'deployCurve'; symbol: string; buy: bigint; minOut: bigint; deadline: number }
+  | { kind: 'buyCurve'; asset: Id; amount: bigint; minOut: bigint; deadline: number }
+  | { kind: 'sellCurve'; asset: Id; amount: bigint; minNet: bigint; deadline: number }
+  /* Class 0 pays the creator's trading fees, 1 Qlyphs' and 2 the settlement charges. */
+  | { kind: 'claimCurve'; asset: Id; class: 0 | 1 | 2 }
+  | MigrateOperation;
+/** MIGRATE, tag 22. COMMIT: `root` commits to the ordered allocations of `asset`, `count` of them
+ * adding up to `total`, and names the context it was computed from (the allocation policy, the
+ * retirement snapshot and holders digest, the seed's receipt), which the reducer checks against its
+ * own state. ALLOC appends up to MAX_ALLOC_ENTRIES of them to the stream of `generation`, recipients
+ * in increasing order. RESTART drops a stream's pending allocations and starts `generation + 1` of the
+ * same commitment; CORRECT does the same with a new count and root. */
+export type MigrateOperation =
+  | {
+      kind: 'migrateCommit';
+      asset: Id;
+      count: number;
+      total: bigint;
+      root: Id;
+      policy: number;
+      snapshot: Id;
+      digest: Id;
+      seedHeight: number;
+      seedIndex: number;
+    }
+  | { kind: 'migrateAlloc'; asset: Id; generation: number; entries: { to: Id; amount: bigint }[] }
+  | { kind: 'migrateRestart'; asset: Id; generation: number }
+  | { kind: 'migrateCorrect'; asset: Id; generation: number; count: number; root: Id };
+/** Whether an operation is a MIGRATE (tag 22). */
+export const isMigrate = (kind: Operation['kind']): boolean =>
+  kind === 'migrateCommit' || kind === 'migrateAlloc' || kind === 'migrateRestart' || kind === 'migrateCorrect';
 /** Fee schedule governance, tag 14. Only the codec syntax lives here; who may sign what is decided
  * by the reducer. */
 export type FeeAdminOp =
@@ -74,7 +123,7 @@ export type FeeAdminOp =
   | { kind: 'feeAdmin'; action: 'setOperator' | 'setGuardian'; account: Id; effective: number }
   | { kind: 'feeAdmin'; action: 'setSentinel'; account: Id };
 /** The operations a wallet user signs: everything except fee schedule governance. */
-export type UserOperation = Exclude<Operation, { kind: 'feeRate' | 'feeAdmin' }>;
+export type UserOperation = Exclude<Operation, { kind: 'feeRate' | 'feeAdmin' } | MigrateOperation>;
 export type FeeGovernanceOperation = Extract<Operation, { kind: 'feeRate' | 'feeAdmin' }>;
 
 export interface Envelope { genesis: Id; sequence: bigint; op: Operation }
@@ -147,6 +196,38 @@ export function encode(e: Envelope): Uint8Array {
     requireThat(Number.isInteger(p.decimals) && p.decimals >= 0 && p.decimals <= 18, 'invalid decimals');
     const tag = p.kind === 'deployProgressive' ? PROGRESSIVE_DEPLOY_TAG : PROGRESSIVE_DEPLOY_V2_TAG;
     parts.push(Uint8Array.of(tag), symbol(p.symbol), Uint8Array.of(p.decimals), positive(p.cap));
+  } else if (p.kind === 'deployCurve') {
+    requireThat(p.buy > 0n || (p.minOut === 0n && p.deadline === 0), 'empty buy must carry no limits');
+    parts.push(Uint8Array.of(CURVE_DEPLOY_TAG), symbol(p.symbol), uint(p.buy, 16), uint(p.minOut, 16), u32(p.deadline));
+  } else if (p.kind === 'buyCurve' || p.kind === 'sellCurve') {
+    const limit = p.kind === 'buyCurve' ? p.minOut : p.minNet;
+    parts.push(Uint8Array.of(p.kind === 'buyCurve' ? CURVE_BUY_TAG : CURVE_SELL_TAG), fromHex(p.asset, 40), positive(p.amount), uint(limit, 16), u32(p.deadline));
+  } else if (p.kind === 'claimCurve') {
+    requireThat(p.class === 0 || p.class === 1 || p.class === 2, 'invalid claim class');
+    parts.push(Uint8Array.of(CURVE_CLAIM_TAG), fromHex(p.asset, 40), Uint8Array.of(p.class));
+  } else if (p.kind === 'migrateCommit') {
+    const u32 = (n: number) => {
+      requireThat(Number.isInteger(n) && n >= 0 && n <= 0xffffffff, 'invalid migrate field');
+      return uint(BigInt(n), 4);
+    };
+    requireThat(p.policy === 1 && (p.count === 0) === (p.total === 0n), 'invalid migrate field');
+    parts.push(
+      Uint8Array.of(MIGRATE_TAG, 0), fromHex(p.asset, 40), u32(p.count), uint(p.total, 16), fromHex(p.root, 32),
+      Uint8Array.of(p.policy), fromHex(p.snapshot, 32), fromHex(p.digest, 32), u32(p.seedHeight), u32(p.seedIndex),
+    );
+  } else if (p.kind === 'migrateAlloc' || p.kind === 'migrateRestart' || p.kind === 'migrateCorrect') {
+    requireThat(Number.isInteger(p.generation) && p.generation >= 0 && p.generation <= 0xffffffff, 'invalid migrate field');
+    const action = p.kind === 'migrateAlloc' ? 1 : p.kind === 'migrateRestart' ? 2 : 3;
+    parts.push(Uint8Array.of(MIGRATE_TAG, action), fromHex(p.asset, 40), uint(BigInt(p.generation), 4));
+    if (p.kind === 'migrateAlloc') {
+      requireThat(Array.isArray(p.entries) && p.entries.length >= 1 && p.entries.length <= MAX_ALLOC_ENTRIES, 'invalid allocation count');
+      parts.push(compact(BigInt(p.entries.length)));
+      // An amount may be 0: a complete list names every entitled holder, its least allocation included.
+      for (const x of p.entries) parts.push(fromHex(x.to, 32), uint(x.amount, 16));
+    } else if (p.kind === 'migrateCorrect') {
+      requireThat(Number.isInteger(p.count) && p.count >= 1 && p.count <= 0xffffffff, 'invalid recipient count');
+      parts.push(uint(BigInt(p.count), 4), fromHex(p.root, 32));
+    }
   } else if (p.kind === 'inscribe') {
     requireThat(isContentType(p.contentType), 'invalid content type');
     const content = fromHex(p.content);
@@ -173,11 +254,11 @@ export function encode(e: Envelope): Uint8Array {
   }
   const out = concat(...parts); requireThat(out.length <= MAX_PAYLOAD, 'payload too large'); return out;
 }
-/** `progressive` reads tag 11, `progressiveV2` tag 12 and `feeSchedule` tags 13 and 14; callers set
- * each only at heights where it is active. */
+/** `progressive` reads tag 11, `progressiveV2` tag 12, `feeSchedule` tags 13 and 14, `curve` tags 16
+ * to 19 and `migration` tag 22; callers set each only at heights where it is active. */
 export function decode(
   data: Uint8Array,
-  options: { progressive?: boolean; progressiveV2?: boolean; feeSchedule?: boolean } = {},
+  options: { progressive?: boolean; progressiveV2?: boolean; feeSchedule?: boolean; curve?: boolean; migration?: boolean } = {},
 ): Envelope {
   requireThat(data.length <= MAX_PAYLOAD, 'payload too large');
   const r = new Reader(data); requireThat(r.id(5) === PROTOCOL_HEADER, 'unknown protocol/version');
@@ -199,6 +280,36 @@ export function decode(
   } else if (tag === PROGRESSIVE_DEPLOY_V2_TAG && options.progressiveV2 === true) {
     const sym = symbol();
     op = { kind: 'deployProgressiveV2', symbol: sym, decimals: r.small(1), cap: r.int(16) };
+  } else if (tag === CURVE_DEPLOY_TAG && options.curve === true) {
+    op = { kind: 'deployCurve', symbol: symbol(), buy: r.int(16), minOut: r.int(16), deadline: r.small(4) };
+  } else if ((tag === CURVE_BUY_TAG || tag === CURVE_SELL_TAG) && options.curve === true) {
+    const asset = r.id(40), amount = r.int(16), limit = r.int(16), deadline = r.small(4);
+    op = tag === CURVE_BUY_TAG ? { kind: 'buyCurve', asset, amount, minOut: limit, deadline } : { kind: 'sellCurve', asset, amount, minNet: limit, deadline };
+  } else if (tag === CURVE_CLAIM_TAG && options.curve === true) {
+    const asset = r.id(40), cls = r.small(1);
+    requireThat(cls <= 2, 'invalid claim class');
+    op = { kind: 'claimCurve', asset, class: cls as 0 | 1 | 2 };
+  } else if (tag === MIGRATE_TAG && options.migration === true) {
+    const action = r.small(1);
+    requireThat(action <= 3, 'unknown migrate action');
+    const asset = r.id(40);
+    if (action === 0) {
+      const count = r.small(4), total = r.int(16), root = r.id(32), policy = r.small(1);
+      requireThat(policy === 1 && (count === 0) === (total === 0n), 'invalid migrate field');
+      op = { kind: 'migrateCommit', asset, count, total, root, policy, snapshot: r.id(32), digest: r.id(32), seedHeight: r.small(4), seedIndex: r.small(4) };
+    } else {
+      const generation = r.small(4);
+      if (action === 1) {
+        const n = r.compact();
+        requireThat(n >= 1n && n <= BigInt(MAX_ALLOC_ENTRIES), 'invalid allocation count');
+        op = { kind: 'migrateAlloc', asset, generation, entries: Array.from({ length: Number(n) }, () => ({ to: r.id(32), amount: r.int(16) })) };
+      } else if (action === 2) op = { kind: 'migrateRestart', asset, generation };
+      else {
+        const count = r.small(4);
+        requireThat(count >= 1, 'invalid recipient count');
+        op = { kind: 'migrateCorrect', asset, generation, count, root: r.id(32) };
+      }
+    }
   } else if (tag === FEE_RATE_TAG && options.feeSchedule === true) {
     op = { kind: 'feeRate', effective: r.small(4), rate: r.int(8) };
   } else if (tag === FEE_ADMIN_TAG && options.feeSchedule === true) {

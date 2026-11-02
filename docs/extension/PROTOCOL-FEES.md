@@ -22,6 +22,12 @@ wallets refuse to sign them.
 - **Rate-derived fees.** Creating a token (tags 0, 11 and 12) and inscribing a Quark (tag 9) each
   cost a 25 USD target, converted at the on-chain rate. Every allowed symbol costs the same,
   whatever its length. Six symbols are blocked and cannot be deployed.
+- **Fixed creation fees from a curve activation.** A curve activation may fix both creation fees
+  from a height (`curveV3.fees`, PROGRESSIVE-MINT-V3.md section 2). From that block every DEPLOY
+  (the curve's included) and every INSCRIBE pays exactly that fixed QTC amount, whatever the rate,
+  and any other amount is rejected with its fee kept; every earlier block keeps the rate-derived
+  fees. The rate, its grids and the governance below keep running. The wallet prices with the fixed
+  fee once it applies at the block after the attested one, and its review then shows no rate.
 - **MINT is fixed.** A plain MINT (tag 1) keeps its fixed fee of 0.01 QTC (`MINT_FEE`) and the
   exact-fee rule at every height, on every network and at every rate. It needs no rate.
 - **Two governance tags.** Tag 13 FEE_RATE (operator) and tag 14 FEE_ADMIN (guardian; CANCEL and
@@ -85,7 +91,9 @@ centsFor(op):                                    // rate-derived kinds only
   inscribe            →  2_500
 
 fee(op, rate)   := max(ED, centsFor(op) * rate / 100)              // exact integer
-legacyFee(kind) := LEGACY_DEPLOY_FEE | LEGACY_INSCRIBE_FEE         // rate-derived kinds only
+legacyFee(kind) := LEGACY_DEPLOY_FEE | LEGACY_INSCRIBE_FEE         // rate-derived kinds only;
+                   // a curve network's fixed fees replace them from their block (PROGRESSIVE-MINT-V3.md section 2),
+                   // and replace fee(op, rate) there too on a ledger with a schedule
 mint fee        := MINT_FEE                                        // every height, every rate
 ```
 
@@ -269,7 +277,9 @@ keeps its verdicts `fee batch failed` and `extrinsic failed`.
 
 ### 5.4 Fee kept
 
-Verdicts keep their form, `accepted` or `rejected: <reason>`. A transaction receipt carries
+Fees add no verdict form: verdicts stay `accepted`, `accepted; <note>` (an acceptance with a note,
+such as a curve token created while its first buy was refused) or `rejected: <reason>`. A
+transaction receipt carries
 `feeKept: boolean`: true when the operation is fee-bearing, the extrinsic succeeded, the receipt
 shows the fee paid to the Qlyphs fee account, and the verdict is a rejection. Wallets and explorers
 show "Qlyphs fee kept" next to such a rejection. It is derived from the receipt, not from the state
@@ -479,8 +489,8 @@ by the runtime. Their account ids are public; the mainnet ids are not yet pinned
 
 Qlyphs wallets (the browser extension and Qlyphs Keys):
 
-- **Attested rate.** A rate-derived operation requires a verified tip attestation from both
-  witnesses. Without one the wallet refuses: "Fees cannot be verified right now." A MINT needs no
+- **Attested rate.** A rate-derived operation requires a verified tip view from both witnesses: the
+  fee state, and the symbol a creation claims, as both sign them at one block. Without one the wallet refuses: "Fees cannot be verified right now." A MINT needs no
   rate: it pays `MINT_FEE`, checked against that constant.
 - **Local fee.** The wallet computes the fee with `fee-schedule.ts` from the attested `current.rate`
   at the attested block `a` (hash `A`). The era is born exactly at `a`, period 256, tip 0. The fee and

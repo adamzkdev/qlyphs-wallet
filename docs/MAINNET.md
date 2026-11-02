@@ -69,6 +69,18 @@ operation is rejected and its fee kept. Minting keeps its fixed 0.01 QTC fee and
 only once a token exists. QTC sends and ordinary token transfers are
 unchanged; their normal network and review checks still apply.
 
+## Curve tokens and the move of lot tokens (wallet 0.10.0, Keys 0.1.20)
+
+From block **312,600** (`A`) the mainnet rules add curve tokens: the wallet signs creating, buying,
+selling and claiming one only from block 312,600 on, and from then refuses a legacy token creation or
+a progressive lot that could land at or after it. Listed lot tokens close at block **312,900** (`C`):
+from there they cannot be minted, sent or listed, and each is replaced by a curve token handed out
+to its holders before it opens. Both heights and the accounts that run the move are pinned in the
+protocol source (`MAINNET_CURVE_V3`, `MAINNET_MIGRATION`) and bound to the witness policy (version 3)
+by `rulesHash`; the wallet reads them from its build, never from a site or a service. Wallets
+built before this release refuse attested operations under the new policy. Details:
+[curve tokens](../apps/extension/README.md#curve-tokens).
+
 Accounts use ML-DSA-87 with the pinned SDK and derivation `m/44'/189189'/account'/0'/0'`. Importing the
 same phrase into a wallet that uses another scheme or derivation path may produce another address.
 Verify the address before transferring assets.

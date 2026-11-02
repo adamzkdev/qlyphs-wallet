@@ -6,6 +6,7 @@ import { MAINNET_BUILD } from './profile.ts';
 import { applyNetworkCopy, networkName } from './network-copy.ts';
 import { formatUnits } from '../../native/src/commands.ts';
 import { FEE_KEPT, feeKept } from './fee-copy.ts';
+import { verdictText } from './verdict-copy.ts';
 await loadNetwork();
 applyNetworkCopy();
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id)! as T;
@@ -188,7 +189,8 @@ async function load(hash = new URL(location.href).searchParams.get('tx') ?? '', 
       if (local.createdAt && Number.isFinite(local.createdAt))
         data.push(['Submitted', new Date(local.createdAt).toLocaleString()]);
     }
-    if (result.verdict) data.push(['Protocol result', result.verdict]);
+    // Any transaction ID can be pasted here: the QTC of one this wallet did not send is not the viewer's.
+    if (result.verdict) data.push(['Protocol result', verdictText(result.verdict, local !== undefined)]);
     if (feeKept(result)) data.push(['Qlyphs fee', FEE_KEPT]);
     const indexed = ['included', 'finalized'].includes(result.status) && !noBroadcast;
     if (indexed) {

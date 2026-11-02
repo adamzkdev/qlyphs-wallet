@@ -28,12 +28,30 @@ import {
   saleFee,
 } from '../../../../packages/native/src/protocol.ts';
 import { PROGRESSIVE_MINT_LOTS } from '../../../../packages/native/src/progressive-mint.ts';
+import { CURVE_V3 } from '../../../../packages/native/src/curve-v3.ts';
+import {
+  curveDigestLines,
+  parseCurveDigestText,
+  trackAttempts,
+  checkPoolSigners,
+} from '../../../../packages/native/src/curve-v3-reducer.ts';
 import { checkFeeState } from '../../../../packages/native/src/fee-schedule.ts';
 import type { FeeState, Grid } from '../../../../packages/native/src/fee-schedule.ts';
 import type { Anchor } from '../../../../packages/native/src/progressive-mint.ts';
+import {
+  MAX_MIGRATION_ASSETS,
+  MAX_MIGRATION_RECIPIENTS,
+  NOT_READY_BUDGET,
+  NOT_READY_PAYER,
+  NOT_READY_RECIPIENT,
+  NOT_READY_RIGHT,
+} from '../../../../packages/native/src/migration.ts';
+import type { Bootstrap, Listed, MigrationState } from '../../../../packages/native/src/migration.ts';
 import type {
   Asset,
   Inscription,
+  LotClosure,
+  Rules,
   State,
   Ticket,
 } from '../../../../packages/native/src/protocol.ts';
@@ -149,18 +167,68 @@ export interface SnapshotFees {
   nextGrid: number;
   nextReset: number;
 }
+/** LotClosure in a snapshot: amounts and the lot number as decimal strings. */
+export interface SnapshotClosure {
+  right: Anchor;
+  lot: string;
+  multisig: string;
+  height: number;
+  hash: string;
+  index: number;
+  refund: { payer: string; received: string; amount: string; status: 'pending' | 'settled' } | null;
+}
+/** A replacement's bootstrap in a snapshot: amounts as decimal strings, its pending allocations as
+ * [recipient, amount] pairs in order. */
+export interface SnapshotBootstrap {
+  asset: string;
+  old: string;
+  phase: Bootstrap['phase'];
+  seeded: string;
+  seeder: string | null;
+  receipt: { height: number; index: number } | null;
+  generation: number;
+  count: number;
+  root: string | null;
+  running: string | null;
+  pending: [string, string][];
+  openAt: number | null;
+}
+/** A listed asset in a snapshot (migration.ts Listed). */
+export interface SnapshotListed {
+  asset: string;
+  status: Listed['status'];
+  reason: string | null;
+  retired: number | null;
+  snapshot: string | null;
+  holders: number;
+  eligible: number;
+  supply: string;
+  digest: string | null;
+  refund: { payer: string; amount: string } | null;
+}
+/** The token migration's state in a snapshot (migration.ts MigrationState): listed assets in their
+ * order, bootstraps by asset id. */
+export interface SnapshotMigration {
+  close: number;
+  m: number;
+  used: number;
+  listed: SnapshotListed[];
+  boots: SnapshotBootstrap[];
+}
 export interface Snapshot {
   /** Format 2 adds `fees`; format 1 is no longer read. */
   format: 2;
   height: number;
   hash: string;
-  /** A progressive asset also carries `right`, the anchor of its current mint right (or null). */
+  /** A progressive asset also carries `right`, the anchor of its current mint right (or null), and
+   * `closed` once its issuance closed (SnapshotClosure). */
   assets: {
     id: string;
     creator: string;
     definition: string;
     minted: string;
     right?: Anchor | null;
+    closed?: SnapshotClosure;
   }[];
   balances: { key: string; amount: string }[];
   sequences: { owner: string; value: string }[];
@@ -190,6 +258,11 @@ export interface Snapshot {
   nextInscription: number;
   /** The fee schedule state, or null while the schedule is not active. */
   fees: SnapshotFees | null;
+  /** progressive-mint-v3 state as its canonical text (curveDigestText), present exactly while the
+   * curve is active. */
+  curve?: string;
+  /** The token migration's state, present exactly from its closing height. */
+  migration?: SnapshotMigration;
 }
 const snapshotGrid = (g: Grid): SnapshotGrid => ({
   id: g.id,
@@ -198,7 +271,8 @@ const snapshotGrid = (g: Grid): SnapshotGrid => ({
   height: g.height,
   index: g.index,
 });
-function snapshotFees(f: FeeState): SnapshotFees {
+/** The fee schedule state as a snapshot (and a view, view.ts) carries it. */
+export function snapshotFees(f: FeeState): SnapshotFees {
   return {
     operator: f.operator,
     guardian: f.guardian,
@@ -212,8 +286,9 @@ function snapshotFees(f: FeeState): SnapshotFees {
     nextReset: f.nextReset,
   };
 }
-/** Strict decoding of a snapshot's fee state: exact keys, ids, integers and decimal rates. */
-function feesValue(v: unknown, height: number): FeeState | null {
+/** Strict decoding of a snapshot's (or a view's) fee state: exact keys, ids, integers and decimal
+ * rates. */
+export function feesValue(v: unknown, height: number): FeeState | null {
   if (v === null) return null;
   const f = object(v, [
     'operator',
@@ -262,9 +337,31 @@ function feesValue(v: unknown, height: number): FeeState | null {
   checkFeeState(fees, height);
   return fees;
 }
+/** definitionHex() by the record it is computed from: an inscription's own record (every
+ * inscription asset shares INSCRIPTION_DEFINITION), any other asset's definition. Neither record is
+ * ever changed, and a changed asset is a copy that keeps its definition, so a snapshot taken at every
+ * block encodes only the definitions added since; re-encoding every inscription's content at every
+ * block made up most of a busy block's cost at the ledger's weight line. */
+const definitions = new WeakMap<object, { genesis: string; hex: string }>();
 /** Canonical definition bytes of an asset, normalized to sequence 0: the DEPLOY payload, or the
  * INSCRIBE payload for an inscription. */
-function definitionHex(a: Asset, genesis: string, ins: Inscription | undefined): string {
+function definitionHex(
+  a: Asset,
+  genesis: string,
+  ins: Pick<Inscription, 'contentType' | 'content'> | undefined,
+): string {
+  const key: object | undefined = a.definition.policy === 'inscription' ? ins : a.definition;
+  const known = key && definitions.get(key);
+  if (known && known.genesis === genesis) return known.hex;
+  const encoded = encodeDefinition(a, genesis, ins);
+  if (key) definitions.set(key, { genesis, hex: encoded });
+  return encoded;
+}
+function encodeDefinition(
+  a: Asset,
+  genesis: string,
+  ins: Pick<Inscription, 'contentType' | 'content'> | undefined,
+): string {
   const d = a.definition;
   if (d.policy === 'inscription') {
     requireThat(ins, 'inscription asset without inscription');
@@ -289,7 +386,176 @@ function definitionHex(a: Asset, genesis: string, ins: Inscription | undefined):
         },
       }),
     );
+  if (d.policy === 'curve-v3')
+    return hex(
+      encode({
+        genesis,
+        sequence: 0n,
+        op: { kind: 'deployCurve', symbol: d.symbol, buy: 0n, minOut: 0n, deadline: 0 },
+      }),
+    );
   return hex(encode({ genesis, sequence: 0n, op: { ...d, policy: d.policy } }));
+}
+/** An asset's entry as a snapshot lists it and a view (view.ts) carries it. An inscription's entry
+ * holds its INSCRIBE payload, so it needs the inscription's content type and content. */
+export function snapshotAsset(
+  id: string,
+  a: Asset,
+  genesis: string,
+  ins: Pick<Inscription, 'contentType' | 'content'> | undefined,
+): Snapshot['assets'][number] {
+  return {
+    id,
+    creator: a.creator,
+    definition: definitionHex(a, genesis, ins),
+    minted: String(a.minted),
+    ...(progressiveProfile(a.definition.policy) ? { right: a.right ? { ...a.right } : null } : {}),
+    ...(a.closed ? { closed: snapshotClosure(a.closed) } : {}),
+  };
+}
+/** The migration state as a snapshot carries it. */
+export function snapshotMigration(m: MigrationState): SnapshotMigration {
+  return {
+    close: m.close,
+    m: m.m,
+    used: m.used,
+    listed: m.assets.map((id) => snapshotListed(id, m.listed.get(id) as Listed)),
+    boots: [...m.boots].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([asset, b]) => snapshotBootstrap(asset, b)),
+  };
+}
+export function snapshotListed(asset: string, l: Listed): SnapshotListed {
+  return {
+    asset,
+    status: l.status,
+    reason: l.reason,
+    retired: l.retired,
+    snapshot: l.snapshot,
+    holders: l.holders,
+    eligible: l.eligible,
+    supply: String(l.supply),
+    digest: l.digest,
+    refund: l.refund && { payer: l.refund.payer, amount: String(l.refund.amount) },
+  };
+}
+export function snapshotBootstrap(asset: string, b: Bootstrap): SnapshotBootstrap {
+  return {
+    asset,
+    old: b.old,
+    phase: b.phase,
+    seeded: String(b.seeded),
+    seeder: b.seeder,
+    receipt: b.receipt && { height: b.receipt.height, index: b.receipt.index },
+    generation: b.generation,
+    count: b.count,
+    root: b.root,
+    running: b.running,
+    pending: b.pending.map((x) => [x.to, String(x.amount)]),
+    openAt: b.openAt,
+  };
+}
+const PHASES: readonly Bootstrap['phase'][] = ['reserved', 'seeded', 'distributing', 'complete'];
+const LISTED: readonly Listed['status'][] = ['invalid', 'closing', 'retired'];
+const REASONS: readonly string[] = [NOT_READY_RIGHT, NOT_READY_PAYER, NOT_READY_RECIPIENT, NOT_READY_BUDGET];
+const optional = <T>(v: unknown, read: (x: unknown) => T): T | null => (v === null ? null : read(v));
+/** A snapshot's bootstrap entry, decoded strictly; the reducer's invariants check it. */
+export function bootstrapValue(raw: unknown): [string, Bootstrap] {
+  const x = object(raw, ['asset', 'old', 'phase', 'seeded', 'seeder', 'receipt', 'generation', 'count', 'root', 'running', 'pending', 'openAt']);
+  requireThat(PHASES.includes(x.phase as Bootstrap['phase']), 'bootstrap phase');
+  requireThat(Array.isArray(x.pending) && x.pending.length <= MAX_MIGRATION_RECIPIENTS, 'bootstrap pending');
+  return [
+    identifier(x.asset, 40),
+    {
+      old: identifier(x.old, 40),
+      phase: x.phase as Bootstrap['phase'],
+      seeded: money(x.seeded),
+      seeder: optional(x.seeder, (v) => identifier(v)),
+      receipt: optional(x.receipt, (v) => {
+        const r = object(v, ['height', 'index']);
+        return { height: natural(r.height, 0xffffffff), index: natural(r.index, 0xffffffff) };
+      }),
+      generation: natural(x.generation, 0xffffffff),
+      count: natural(x.count, MAX_MIGRATION_RECIPIENTS),
+      root: optional(x.root, (v) => identifier(v)),
+      running: optional(x.running, (v) => identifier(v)),
+      pending: (x.pending as unknown[]).map((p) => {
+        requireThat(Array.isArray(p) && p.length === 2, 'bootstrap pending');
+        return { to: identifier(p[0]), amount: money(p[1]) };
+      }),
+      openAt: optional(x.openAt, (v) => natural(v, 0xffffffff)),
+    },
+  ];
+}
+/** A snapshot's listed-asset entry, decoded strictly; the reducer's invariants check it. */
+export function listedValue(raw: unknown, height: number): [string, Listed] {
+  const x = object(raw, ['asset', 'status', 'reason', 'retired', 'snapshot', 'holders', 'eligible', 'supply', 'digest', 'refund']);
+  requireThat(LISTED.includes(x.status as Listed['status']) && (x.reason === null || REASONS.includes(x.reason as string)), 'listed status');
+  return [
+    identifier(x.asset, 40),
+    {
+      status: x.status as Listed['status'],
+      reason: x.reason as string | null,
+      retired: optional(x.retired, (v) => natural(v, height)),
+      snapshot: optional(x.snapshot, (v) => identifier(v)),
+      holders: natural(x.holders, MAX_MIGRATION_RECIPIENTS),
+      eligible: natural(x.eligible, MAX_MIGRATION_RECIPIENTS),
+      supply: money(x.supply),
+      digest: optional(x.digest, (v) => identifier(v)),
+      refund: optional(x.refund, (v) => {
+        const r = object(v, ['payer', 'amount']);
+        return { payer: identifier(r.payer), amount: money(r.amount) };
+      }),
+    },
+  ];
+}
+/** A snapshot's migration state, decoded strictly: listed assets in sorted order, sorted bootstraps. */
+function migrationValue(raw: unknown, height: number): MigrationState {
+  const x = object(raw, ['close', 'm', 'used', 'listed', 'boots']);
+  requireThat(
+    Array.isArray(x.listed) && x.listed.length >= 1 && x.listed.length <= MAX_MIGRATION_ASSETS && Array.isArray(x.boots) && x.boots.length <= MAX_MIGRATION_ASSETS,
+    'migration snapshot',
+  );
+  const listed = sorted((x.listed as unknown[]).map((l) => listedValue(l, height)), ([a]) => a);
+  const boots = sorted((x.boots as unknown[]).map(bootstrapValue), ([a]) => a);
+  return {
+    close: natural(x.close, height),
+    m: natural(x.m, 0xffffffff),
+    assets: listed.map(([a]) => a),
+    used: natural(x.used),
+    listed: new Map(listed),
+    boots: new Map(boots),
+  };
+}
+function snapshotClosure(c: LotClosure): SnapshotClosure {
+  const r = c.refund;
+  return {
+    right: { ...c.right },
+    lot: String(c.lot),
+    multisig: c.multisig,
+    height: c.height,
+    hash: c.hash,
+    index: c.index,
+    refund: r ? { payer: r.payer, received: String(r.received), amount: String(r.amount), status: r.status } : null,
+  };
+}
+/** A snapshot's `closed` entry, decoded strictly; the reducer's invariants check it against its asset. */
+function closureValue(raw: unknown, height: number): LotClosure {
+  const x = object(raw, ['right', 'lot', 'multisig', 'height', 'hash', 'index', 'refund']);
+  const a = object(x.right, ['height', 'hash', 'index']);
+  let refund: LotClosure['refund'] = null;
+  if (x.refund !== null) {
+    const r = object(x.refund, ['payer', 'received', 'amount', 'status']);
+    requireThat(r.status === 'pending' || r.status === 'settled', 'refund status');
+    refund = { payer: identifier(r.payer), received: money(r.received), amount: money(r.amount), status: r.status };
+  }
+  return {
+    right: { height: natural(a.height, height), hash: identifier(a.hash), index: natural(a.index, 0xffffffff) },
+    lot: money(x.lot, BigInt(PROGRESSIVE_MINT_LOTS)),
+    multisig: identifier(x.multisig),
+    height: natural(x.height, height),
+    hash: identifier(x.hash),
+    index: natural(x.index, 0xffffffff),
+    refund,
+  };
 }
 /** Journal text / insertion order / provisional heads are deliberately not consensus state. */
 export function snapshot(s: State, genesis: string): Snapshot {
@@ -301,64 +567,208 @@ export function snapshot(s: State, genesis: string): Snapshot {
 export function tipSnapshot(s: State, genesis: string): Snapshot {
   return encodeSnapshot(s, genesis);
 }
-function encodeSnapshot(s: State, genesis: string): Snapshot {
+function encodeSnapshot(s: Readonly<State>, genesis: string): Snapshot {
+  const x = lazySnapshot(s, genesis);
+  return {
+    format: x.format,
+    height: x.height,
+    hash: x.hash,
+    assets: [...x.assets()],
+    balances: [...x.balances()],
+    sequences: [...x.sequences()],
+    multisigs: [...x.multisigs()],
+    tickets: [...x.tickets()],
+    symbols: [...x.symbols()],
+    inscriptions: [...x.inscriptions()],
+    nextInscription: x.nextInscription,
+    fees: x.fees,
+    ...(x.curve ? { curve: [...x.curve()].join('\n') } : {}),
+    ...(x.migration ? { migration: x.migration } : {}),
+  };
+}
+type SnapshotList = 'assets' | 'balances' | 'sequences' | 'multisigs' | 'tickets' | 'symbols' | 'inscriptions';
+/** A snapshot whose large members are produced on demand: each list record by record, in order,
+ * and the curve text line by line (its lines joined by '\n' are the text). Each call starts over. */
+export type LazySnapshot = Omit<Snapshot, SnapshotList | 'curve'> & {
+  [K in SnapshotList]: () => Iterable<Snapshot[K][number]>;
+} & { curve?: () => Iterable<string> };
+/** The snapshot of `s` as tipSnapshot() builds it, left lazy: a caller that only writes or hashes
+ * its canonical text can do so record by record and never hold the whole snapshot. */
+export function lazySnapshot(s: Readonly<State>, genesis: string): LazySnapshot {
   const pairs = <T>(m: Map<string, T>) => [...m].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   return {
     format: 2,
     height: s.height,
     hash: s.hash,
-    assets: pairs(s.assets).map(([id, a]) => ({
-      id,
-      creator: a.creator,
-      definition: definitionHex(a, genesis, s.inscriptions.get(id)),
-      minted: String(a.minted),
-      ...(progressiveProfile(a.definition.policy)
-        ? { right: a.right ? { ...a.right } : null }
-        : {}),
-    })),
-    balances: pairs(s.balances)
-      .filter(([, n]) => n > 0n)
-      .map(([key, n]) => ({ key, amount: String(n) })),
-    sequences: pairs(s.sequences).map(([owner, n]) => ({ owner, value: String(n) })),
-    multisigs: pairs(s.multisigs).map(([id, m]) => ({
-      id,
-      threshold: m.threshold,
-      signers: [...m.signers].sort(),
-    })),
-    tickets: pairs(s.tickets).map(([key, t]) => ({
-      key,
-      multisig: t.multisig,
-      proposal: t.proposal,
-      seller: t.seller,
-      callHex: t.callHex,
-      createdHeight: t.createdHeight,
-      status: t.status,
-      settlement: t.settlement ?? null,
-    })),
-    symbols: pairs(s.symbols).map(([symbol, asset]) => ({ symbol, asset })),
-    inscriptions: [...s.inscriptions.values()]
-      .sort((a, b) => a.number - b.number)
-      .map((x) => ({
-        number: x.number,
-        id: x.id,
-        creator: x.creator,
-        contentType: x.contentType,
-        content: x.content,
-        height: x.height,
-        index: x.index,
-      })),
+    *assets() {
+      for (const [id, a] of pairs(s.assets))
+        yield snapshotAsset(id, a, genesis, s.inscriptions.get(id));
+    },
+    *balances() {
+      for (const [key, n] of pairs(s.balances)) if (n > 0n) yield { key, amount: String(n) };
+    },
+    *sequences() {
+      for (const [owner, n] of pairs(s.sequences)) yield { owner, value: String(n) };
+    },
+    *multisigs() {
+      for (const [id, m] of pairs(s.multisigs))
+        yield { id, threshold: m.threshold, signers: [...m.signers].sort() };
+    },
+    *tickets() {
+      for (const [key, t] of pairs(s.tickets))
+        yield {
+          key,
+          multisig: t.multisig,
+          proposal: t.proposal,
+          seller: t.seller,
+          callHex: t.callHex,
+          createdHeight: t.createdHeight,
+          status: t.status,
+          settlement: t.settlement ?? null,
+        };
+    },
+    *symbols() {
+      for (const [symbol, asset] of pairs(s.symbols)) yield { symbol, asset };
+    },
+    *inscriptions() {
+      for (const x of [...s.inscriptions.values()].sort((a, b) => a.number - b.number))
+        yield {
+          number: x.number,
+          id: x.id,
+          creator: x.creator,
+          contentType: x.contentType,
+          content: x.content,
+          height: x.height,
+          index: x.index,
+        };
+    },
     nextInscription: s.nextInscription,
     fees: s.fees && snapshotFees(s.fees),
+    ...(s.curve ? { curve: () => curveDigestLines(s) } : {}),
+    ...(s.migration ? { migration: snapshotMigration(s.migration) } : {}),
   };
 }
+/** How long a curve text snapshotState accepts, and how it checks that the input is exactly the
+ * canonical encoding of the state it decoded. */
+export interface SnapshotBounds {
+  curveText: number;
+  sameText(restored: Snapshot, input: unknown): boolean;
+}
+/** The attested format's own bounds: what every wallet and witness proof is held to. */
+export const PROOF_BOUNDS: SnapshotBounds = Object.freeze({
+  curveText: MAX_PROOF_BYTES,
+  sameText: (restored: Snapshot, input: unknown) => canonical(restored) === canonical(input),
+});
+/** One asset entry of a snapshot (or a view, view.ts), decoded strictly: its definition must be the
+ * canonical DEPLOY (or INSCRIBE) payload at sequence 0 on `genesis`, its id must name its creator,
+ * and a progressive asset carries the anchor of its current right, at most `height`. An
+ * inscription's entry also gives its INSCRIBE content, which a snapshot's inscriptions must match. */
+export function snapshotAssetValue(
+  raw: unknown,
+  genesis: string,
+  height: number,
+): {
+  id: string;
+  asset: Asset;
+  inscription: { contentType: string; content: string } | null;
+} {
+  requireThat(raw && typeof raw === 'object' && !Array.isArray(raw), 'object required');
+  const r = raw as Record<string, unknown>;
+  const definition = decode(fromHex(String(r.definition)), {
+    progressive: true,
+    progressiveV2: true,
+    curve: true,
+  });
+  const op = definition.op;
+  const progressive = op.kind === 'deployProgressive' || op.kind === 'deployProgressiveV2';
+  // A progressive asset carries one more field, the anchor of its current right, and a second one,
+  // how its terminal right ended, once its issuance closed.
+  const x = object(
+    r,
+    progressive
+      ? ['id', 'creator', 'definition', 'minted', 'right', ...(Object.hasOwn(r, 'closed') ? ['closed'] : [])]
+      : ['id', 'creator', 'definition', 'minted'],
+  );
+  const id = identifier(x.id, 40),
+    creator = identifier(x.creator);
+  requireThat(creator !== ZERO && id.startsWith(creator), 'asset identity');
+  requireThat(
+    definition.genesis === genesis &&
+      definition.sequence === 0n &&
+      (op.kind === 'deploy' ||
+        op.kind === 'inscribe' ||
+        progressive ||
+        (op.kind === 'deployCurve' && op.buy === 0n)),
+    'asset definition',
+  );
+  if (op.kind === 'deployProgressive' || op.kind === 'deployProgressiveV2') {
+    let right: Anchor | null = null;
+    if (x.right !== null) {
+      const a = object(x.right, ['height', 'hash', 'index']);
+      right = {
+        height: natural(a.height, height),
+        hash: identifier(a.hash),
+        index: natural(a.index, 0xffffffff),
+      };
+    }
+    return {
+      id,
+      inscription: null,
+      asset: {
+        creator,
+        definition: {
+          kind: 'deploy',
+          symbol: op.symbol,
+          decimals: op.decimals,
+          cap: op.cap,
+          limit: op.cap / PROGRESSIVE_MINT_LOTS,
+          policy: op.kind === 'deployProgressive' ? 'progressive' : 'progressive-v2',
+        },
+        minted: money(x.minted),
+        right,
+        ...(x.closed === undefined ? {} : { closed: closureValue(x.closed, height) }),
+      },
+    };
+  }
+  if (op.kind === 'deployCurve')
+    return {
+      id,
+      inscription: null,
+      asset: {
+        creator,
+        definition: {
+          kind: 'deploy',
+          symbol: op.symbol,
+          decimals: CURVE_V3.decimals,
+          cap: CURVE_V3.totalSupply,
+          limit: 0n,
+          policy: 'curve-v3',
+        },
+        minted: money(x.minted),
+      },
+    };
+  if (op.kind === 'inscribe')
+    return {
+      id,
+      inscription: { contentType: op.contentType, content: op.content },
+      asset: { creator, definition: { ...INSCRIPTION_DEFINITION }, minted: money(x.minted) },
+    };
+  return { id, inscription: null, asset: { creator, definition: op, minted: money(x.minted) } };
+}
 /** Decode an authenticated snapshot defensively. Never use an unsigned API checkpoint. Mainnet
- * snapshots exist only once its activation is reviewed (`reviewed`, a parameter for tests). */
+ * snapshots exist only once its activation is reviewed (`reviewed`, a parameter for tests). Only a
+ * caller restoring a snapshot it produced and stored itself may pass larger `bounds`; every proof a
+ * wallet or a peer sends keeps PROOF_BOUNDS. A caller that knows the chain's `rules` passes them:
+ * the state is then also checked against them, as a restored checkpoint is (fee and curve state
+ * present exactly while active, and a lot closure only inside its window on a ledger with history). */
 export function snapshotState(
   input: unknown,
   genesis: string,
   reviewed: boolean = mainnetReviewed(),
+  bounds: SnapshotBounds = PROOF_BOUNDS,
+  rules?: Rules,
 ): State {
-  const v = object(input, [
+  const keys = [
     'format',
     'height',
     'hash',
@@ -371,7 +781,10 @@ export function snapshotState(
     'inscriptions',
     'nextInscription',
     'fees',
-  ]);
+  ];
+  const curved = input !== null && typeof input === 'object' && 'curve' in input;
+  const migrating = input !== null && typeof input === 'object' && 'migration' in input;
+  const v = object(input, [...keys, ...(curved ? ['curve'] : []), ...(migrating ? ['migration'] : [])]);
   requireThat(
     v.format === 2 && (genesis !== MAINNET || !!reviewed),
     'unsupported snapshot/network',
@@ -392,6 +805,14 @@ export function snapshotState(
     fees: feesValue(v.fees, height),
     journal: [],
   };
+  if (curved) {
+    requireThat(typeof v.curve === 'string' && v.curve.length <= bounds.curveText, 'curve snapshot');
+    // Under a successor set each pool counts its live attempts, derived from them; every pool is at its
+    // own address or, rotated, at its successor's.
+    s.curve = trackAttempts(parseCurveDigestText(v.curve), rules?.curveV3?.successor !== undefined);
+    if (rules?.curveV3) checkPoolSigners(s.curve, genesis, rules.curveV3);
+  }
+  if (migrating) s.migration = migrationValue(v.migration, height);
   requireThat(s.nextInscription >= FIRST_INSCRIPTION, 'inscription counter');
   /** INSCRIBE definitions by asset id: the inscriptions list must match them exactly. */
   const definitions = new Map<string, { contentType: string; content: string }>();
@@ -412,58 +833,9 @@ export function snapshotState(
     return x as Record<string, unknown>;
   });
   for (const raw of sorted(assets, (x) => identifier(x.id, 40))) {
-    const definition = decode(fromHex(String(raw.definition)), {
-      progressive: true,
-      progressiveV2: true,
-    });
-    const op = definition.op;
-    const progressive = op.kind === 'deployProgressive' || op.kind === 'deployProgressiveV2';
-    // A progressive asset carries exactly one more field: the anchor of its current right.
-    const x = object(
-      raw,
-      progressive
-        ? ['id', 'creator', 'definition', 'minted', 'right']
-        : ['id', 'creator', 'definition', 'minted'],
-    );
-    const id = identifier(x.id, 40),
-      creator = identifier(x.creator);
-    requireThat(creator !== ZERO && id.startsWith(creator), 'asset identity');
-    requireThat(
-      definition.genesis === genesis &&
-        definition.sequence === 0n &&
-        (op.kind === 'deploy' || op.kind === 'inscribe' || progressive),
-      'asset definition',
-    );
-    if (op.kind === 'inscribe') definitions.set(id, op);
-    if (op.kind === 'deployProgressive' || op.kind === 'deployProgressiveV2') {
-      let right: Anchor | null = null;
-      if (x.right !== null) {
-        const a = object(x.right, ['height', 'hash', 'index']);
-        right = {
-          height: natural(a.height, height),
-          hash: identifier(a.hash),
-          index: natural(a.index, 0xffffffff),
-        };
-      }
-      s.assets.set(id, {
-        creator,
-        definition: {
-          kind: 'deploy',
-          symbol: op.symbol,
-          decimals: op.decimals,
-          cap: op.cap,
-          limit: op.cap / PROGRESSIVE_MINT_LOTS,
-          policy: op.kind === 'deployProgressive' ? 'progressive' : 'progressive-v2',
-        },
-        minted: money(x.minted),
-        right,
-      });
-    } else
-      s.assets.set(id, {
-        creator,
-        definition: op.kind === 'inscribe' ? { ...INSCRIPTION_DEFINITION } : op,
-        minted: money(x.minted),
-      });
+    const { id, asset, inscription } = snapshotAssetValue(raw, genesis, height);
+    if (inscription) definitions.set(id, inscription);
+    s.assets.set(id, asset);
   }
   for (const x of sorted(
     list(v.balances).map((x) => object(x, ['key', 'amount'])),
@@ -584,8 +956,8 @@ export function snapshotState(
     });
   }
   requireThat(definitions.size === s.inscriptions.size, 'inscription/definition mismatch');
-  assertInvariants(s);
-  requireThat(canonical(snapshot(s, genesis)) === canonical(input), 'noncanonical snapshot');
+  assertInvariants(s, true, rules);
+  requireThat(bounds.sameText(snapshot(s, genesis), input), 'noncanonical snapshot');
   return s;
 }
 export interface TrustKey {
@@ -698,6 +1070,78 @@ export interface Attestation {
   statement: Statement;
   signature: string;
 }
+/** The exact fields of a state (or tip) statement. */
+const STATEMENT_FIELDS = [
+  'format',
+  'protocol',
+  'policyVersion',
+  'genesis',
+  'activation',
+  'runtimeHash',
+  'rulesHash',
+  'height',
+  'blockHash',
+  'parentHash',
+  'stateRoot',
+  'challenge',
+  'issuedAt',
+  'expiresAt',
+  'operator',
+  'keyId',
+];
+/** What every QPA1 statement shares, whatever it signs: format, protocol, and the trusted policy's
+ * version, network, activation, runtime and rules. */
+type PolicyFields = Pick<
+  Statement,
+  'format' | 'protocol' | 'policyVersion' | 'genesis' | 'activation' | 'runtimeHash' | 'rulesHash'
+>;
+/** Refuses a statement made under another policy, network, runtime or rules. */
+export function checkStatementPolicy(s: PolicyFields, p: Policy): void {
+  requireThat(
+    s.format === 1 &&
+      s.protocol === PROTOCOL &&
+      s.policyVersion === p.version &&
+      s.genesis === p.genesis &&
+      canonical(s.activation) === canonical(p.activation) &&
+      s.runtimeHash === p.runtimeHash &&
+      s.rulesHash === p.rulesHash,
+    'foreign policy/network/runtime/rules',
+  );
+}
+/** Accepts one statement's signature: a bounded lifetime that includes `now`, issued by a required
+ * operator not seen yet in this bundle (added to `seen`), under a live key of that operator, and a
+ * valid ML-DSA-87 signature over `signed()`, the statement's bytes in its own signing domain. */
+export function checkStatementSignature(
+  s: Pick<Statement, 'issuedAt' | 'expiresAt' | 'operator' | 'keyId'>,
+  signature: unknown,
+  p: Policy,
+  now: number,
+  seen: Set<string>,
+  signed: () => Uint8Array,
+): void {
+  const issued = natural(s.issuedAt),
+    expires = natural(s.expiresAt);
+  requireThat(
+    issued <= now &&
+      expires > now &&
+      expires > issued &&
+      expires - issued <= MAX_TTL_MS &&
+      now - issued <= MAX_TTL_MS,
+    'stale/future attestation',
+  );
+  requireThat(
+    p.requiredOperators.includes(s.operator) && !seen.has(s.operator),
+    'duplicate/untrusted witness',
+  );
+  seen.add(s.operator);
+  const k = p.keys.find((k) => k.keyId === s.keyId && k.operator === s.operator);
+  requireThat(
+    k && !k.revoked && k.notBefore <= issued && now < k.notAfter && expires <= k.notAfter,
+    'unknown/revoked/expired key',
+  );
+  const sig = fromHex(String(signature), 4627);
+  requireThat(ml_dsa87.verify(sig, signed(), fromHex(k.publicKey, 2592)), 'invalid ML-DSA signature');
+}
 export interface Bundle {
   snapshot: Snapshot;
   attestations: Attestation[];
@@ -731,8 +1175,9 @@ export function verifyBundle(
   challenge: string,
   before: Cursor | null,
   now = Date.now(),
+  rules?: Rules,
 ): { state: State; cursor: Cursor } {
-  const { state, cursor } = verifyStatements(input, trusted, challenge, now, statementBytes);
+  const { state, cursor } = verifyStatements(input, trusted, challenge, now, statementBytes, rules);
   if (before) {
     before = cursorValue(before);
     requireThat(
@@ -755,8 +1200,9 @@ export function verifyTipBundle(
   challenge: string,
   block: { height: number; hash: string },
   now = Date.now(),
+  rules?: Rules,
 ): State {
-  const { state } = verifyStatements(input, trusted, challenge, now, tipStatementBytes);
+  const { state } = verifyStatements(input, trusted, challenge, now, tipStatementBytes, rules);
   requireThat(state.height === block.height && state.hash === block.hash, 'tip at another block');
   return state;
 }
@@ -766,12 +1212,13 @@ function verifyStatements(
   challenge: string,
   now: number,
   bytes: (s: Statement) => Uint8Array,
+  rules?: Rules,
 ): { state: State; cursor: Cursor } {
   const p = policy(trusted, now);
   identifier(challenge);
   const b = object(input, ['snapshot', 'attestations']);
   requireThat(enc.encode(canonical(b)).length <= MAX_PROOF_BYTES, 'proof too large');
-  const snap = snapshotState(b.snapshot, p.genesis),
+  const snap = snapshotState(b.snapshot, p.genesis, undefined, PROOF_BOUNDS, rules),
     root = stateRoot(b.snapshot);
   requireThat(snap.height >= p.activation.height, 'before activation');
   const attestations = list(b.attestations);
@@ -780,34 +1227,8 @@ function verifyStatements(
   let parent: string | null = null;
   for (const raw of attestations) {
     const a = object(raw, ['statement', 'signature']);
-    const s = object(a.statement, [
-      'format',
-      'protocol',
-      'policyVersion',
-      'genesis',
-      'activation',
-      'runtimeHash',
-      'rulesHash',
-      'height',
-      'blockHash',
-      'parentHash',
-      'stateRoot',
-      'challenge',
-      'issuedAt',
-      'expiresAt',
-      'operator',
-      'keyId',
-    ]) as unknown as Statement;
-    requireThat(
-      s.format === 1 &&
-        s.protocol === PROTOCOL &&
-        s.policyVersion === p.version &&
-        s.genesis === p.genesis &&
-        canonical(s.activation) === canonical(p.activation) &&
-        s.runtimeHash === p.runtimeHash &&
-        s.rulesHash === p.rulesHash,
-      'foreign policy/network/runtime/rules',
-    );
+    const s = object(a.statement, STATEMENT_FIELDS) as unknown as Statement;
+    checkStatementPolicy(s, p);
     requireThat(
       s.height === snap.height &&
         s.blockHash === snap.hash &&
@@ -818,31 +1239,7 @@ function verifyStatements(
     identifier(s.parentHash);
     requireThat(parent === null || parent === s.parentHash, 'divergent parent');
     parent = s.parentHash;
-    const issued = natural(s.issuedAt),
-      expires = natural(s.expiresAt);
-    requireThat(
-      issued <= now &&
-        expires > now &&
-        expires > issued &&
-        expires - issued <= MAX_TTL_MS &&
-        now - issued <= MAX_TTL_MS,
-      'stale/future attestation',
-    );
-    requireThat(
-      p.requiredOperators.includes(s.operator) && !seen.has(s.operator),
-      'duplicate/untrusted witness',
-    );
-    seen.add(s.operator);
-    const k = p.keys.find((k) => k.keyId === s.keyId && k.operator === s.operator);
-    requireThat(
-      k && !k.revoked && k.notBefore <= issued && now < k.notAfter && expires <= k.notAfter,
-      'unknown/revoked/expired key',
-    );
-    const sig = fromHex(String(a.signature), 4627);
-    requireThat(
-      ml_dsa87.verify(sig, bytes(s), fromHex(k.publicKey, 2592)),
-      'invalid ML-DSA signature',
-    );
+    checkStatementSignature(s, a.signature, p, now, seen, () => bytes(s));
   }
   const cursor = {
     policyVersion: p.version,

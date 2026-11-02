@@ -46,7 +46,10 @@ For the injected extension provider, `connect` explicitly requests disclosure of
 An existing compatible grant can return without another connect confirmation, but
 never authorizes a signature. Before any wallet exists, `connect` rejects with `UNAUTHORIZED` and the
 extension opens its setup page (at most once a minute, however often a site asks). `accounts` exposes only the current authorized account,
-or `[]` when unapproved, locked, unconfigured or disconnected. Hidden accounts, names,
+or `[]` when unapproved, unconfigured or disconnected. Locking the wallet, its unlock deadline and a
+background restart leave a connected site's account in place, as the Keys snapshot below does: the
+site learned that address when it connected, and the lock guards signing, whose review window asks
+for the password first. Hidden accounts, names,
 HD paths, counts, session deadlines and grant lists are never sent. `network` returns
 the pinned public manifest (`network: 'development' | 'mainnet'`) or null, never an endpoint-selection mechanism.
 
@@ -129,13 +132,31 @@ The envelope remains exactly `{ owner, genesis, command }`. Base-unit values are
 strings (0.1 QTC is 100000000000 base units, 12 decimals). Account IDs are
 full 32-byte hexadecimal IDs; assets are full 40-byte IDs, never tickers. Commands are
 `sendQtc`, `deploy`, `mint`, `transfer`, `pair`, `sell`, `buy`, `cancel`, `inscribe`,
-`deployProgressive`, `deployProgressiveV2` and `mintProgressive` from
+`deployProgressive`, `deployProgressiveV2`, `mintProgressive` and, on development and test networks
+only, the curve token commands `deployCurve`, `buyCurve`, `sellCurve` and `claimCurve` from
 [`packages/native/src/commands.ts`](../../packages/native/src/commands.ts). No second dapp encoder is required.
 `mintProgressive` is `{ kind, asset, lot, profile? }` with `lot` a JSON integer from 1 to 1000:
 the lot the dapp showed its user, and `profile` the lot fee profile it priced it with,
 `progressive-1000-v1` (the default) or `progressive-1000-v2`. The wallet signs it only when fresh
 attested state names that same lot as the next one of a token on that profile, so a price the dapp
 displayed can never turn into another.
+
+Curve token commands carry the dapp's limits, never a price: `buyCurve` is `{ kind, asset, amount,
+minOut, deadline }` with `amount` the gross QTC sent to the token's pool (the 1 % fee comes out of
+it, the rest buys tokens), `sellCurve` is `{ kind, asset, amount, minNet, deadline }` with `amount`
+in token base units (6 decimals), `deployCurve` is `{ kind, symbol, buy, minOut, deadline }` (`buy`
+the gross of an optional first buy, `'0'` with `minOut` `'0'` and `deadline` 0 for none) and
+`claimCurve` is `{ kind, asset, class: 0 }`.
+`deadline` is a block height at most 7 blocks after inclusion; a dapp sends its head plus 7.
+`minOut` and `minNet` are required, and must be at least 95 % of the outcome at the block the
+wallet attests: a wider limit, or a minimum of `'0'` on any trade that moves QTC, is refused. Compute
+the minimum from a fresh head, rounded up: `ceil(quote × (10000 − bps) / 10000)`, since rounding
+down can land one atom outside the 5 % bound; 2 % below the quote is the recommended default, and
+the review cautions the user above it. The
+wallet takes every figure it shows from a fresh view both witnesses attest (the records the trade
+reads, [SECURITY.md](SECURITY.md#curve-tokens)), derives the pool itself, and refuses
+a minimum above the attested outcome, a first buy that would receive more than 20,000,000 tokens,
+and a claim by anyone but the creator ([wallet README](../../apps/extension/README.md#curve-tokens)).
 
 Every write requires a private confirmation: one per transaction request, or one per mint session
 for a bounded series of lot payments ([below](#mint-sessions)). Each signature still uses
@@ -146,7 +167,7 @@ Purchases, progressive lot mints and mint sessions require compiled PQ trust pin
 and fail-closed attestation checks; a build without a policy, and the mainnet side of every
 switchable build, refuses all three. Mainnet progressive tokens, lot mints and mint sessions start at block 218,350. Where the build has a [fee schedule](PROTOCOL-FEES.md), as every mainnet
 build does, `deploy`, `deployProgressive`, `deployProgressiveV2` and `inscribe` also require a
-verified tip attestation: their Qlyphs fee is a 25 USD target converted at the attested on-chain
+verified tip view of both witnesses: their Qlyphs fee is a 25 USD target converted at the attested on-chain
 rate (on mainnet below block 218,350, the fixed legacy fee), capped by the wallet's compiled ceiling
 (1 QTC), and a blocked symbol (`BTC ETH QLYPHS QTC USDC USDT`) is refused. A mainnet build without
 the witness policy refuses these four; `mint` keeps its fixed 0.01 QTC fee. No signRaw,
@@ -166,7 +187,10 @@ Mainnet and development builds, with the same limits. The Qlyphs Keys adapter of
 builds only for now ([Keys](../../apps/keys/README.md)). A mint session lets a dapp ask for up to N lots of one
 progressive token in a single private review. After approval the wallet signs separate lot
 payments, one at a time, each built and checked like a single `mintProgressive` lot, until N lots are
-in a block, a limit is reached, the user stops it or its context ends.
+in a block, a limit is reached, the user stops it or its context ends. Lots and mint sessions exist only
+on networks without curve tokens: a build with a curve activation takes no progressive tokens, so a
+session never meets the ledger's admission line of those networks, which would refuse a lot that
+would be its buyer's first balance of the token.
 
 ```ts
 const caps = await window.qlyphs.request({ method: 'capabilities' });
@@ -310,7 +334,9 @@ block), `stopped` (ended in the wallet, including closing its window), `cancelle
 restart, update or channel loss), `race-lost` (one lost race more than the retries), `attempt-limit`,
 `spend-limit`, `fee-limit` (the next lot costs more than `maxFeePerLot`), `sold-out`, `failed`,
 `unverified` (an outcome, balance, nonce, block, reorganization or signing context the wallet could
-not verify), `insufficient-funds` and `unavailable`. When several limits hold at once, the end is the
+not verify), `insufficient-funds` and `unavailable` (also when the network's rules change: where v2
+lot issuance closes, a session stops before any payment that could land after it; a payment the
+chain records for a later claim in tokens shows as `failed`). When several limits hold at once, the end is the
 first of `completed`, `sold-out`, `race-lost`, `attempt-limit`, then the deadline (`deadline`, or
 `locked` when the unlock deadline came first). These values never name the wallet window or which
 context changed.
@@ -577,6 +603,12 @@ have been sent. Wallets older than reasons send neither field: show the code's w
 | `timeout` | a service did not answer in time | yes |
 | `state-changed` | nonce, sequence, block, reservation or call changed during the review | yes, review again |
 | `review-expired` | the review or request expired | yes |
+| `price-moved` | a curve trade's minimum is above what it gets in the attested state | yes, review again |
+| `amount-out-of-range` | a curve trade is below the minimum size, above what is left on the curve, or above the creator limit | after changing the amount |
+| `insufficient-tokens` | a sale is larger than the tokens available | after changing the amount |
+| `trading-closed` | the curve is complete or halted, or the asset is not a live curve token | no |
+| `payouts-busy` | the curve is paying out a backlog, or this account's previous sell is not paid yet | yes, once it clears |
+| `at-capacity` | the ledger is at its admission line: no new token or position | no |
 | `cancelled` | the request was cancelled | yes |
 | `insufficient-funds` | not enough available QTC | after funding |
 | `fee-changed` | the fee no longer matches the review | yes, review again |

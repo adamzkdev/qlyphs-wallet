@@ -1,25 +1,21 @@
-/** The wallet's use of witness attestations: purchases, lot mints, mint sessions and fees. Trust pins
- * MUST be compiled into the installed wallet, not accepted from an API response or from a page
- * message. */
+/** The wallet's use of witness attestations: purchases from whole finalized bundles; lot mints, mint
+ * sessions, fee quotes and curve trades from views of the records each one reads. Trust pins MUST be
+ * compiled into the installed wallet, not accepted from an API response or from a page message. */
 import { fromHex, hex, requireThat } from '../../../packages/native/src/codec.ts';
+import type { CurveV3Rules } from '../../../packages/native/src/curve-v3.ts';
 import {
   balanceOf,
   progressiveLot,
   progressiveProfile,
 } from '../../../packages/native/src/protocol.ts';
-import type { ProgressiveLot, State } from '../../../packages/native/src/protocol.ts';
+import type { LedgerSize, ProgressiveLot, State } from '../../../packages/native/src/protocol.ts';
 import { PROGRESSIVE_MINT_LOTS } from '../../../packages/native/src/progressive-mint.ts';
 import type { Anchor, ProgressiveProfile } from '../../../packages/native/src/progressive-mint.ts';
-import {
-  verifyBundle,
-  verifyTipBundle,
-  verifiedFeeSchedule,
-  verifiedPurchase,
-  policy,
-  cursorValue,
-} from '../src/pq/checkpoint.ts';
-import type { Policy, Cursor, Bundle } from '../src/pq/checkpoint.ts';
-import { boundedJson } from '../src/pq/transport.ts';
+import { verifyBundle, verifiedPurchase, policy, cursorValue } from '../src/pq/checkpoint.ts';
+import type { Policy, Cursor } from '../src/pq/checkpoint.ts';
+import { boundedJson, READ_MS } from '../src/pq/transport.ts';
+import { MAX_VIEW_BUNDLE_BYTES, setViewQuery, verifyViewBundle, viewRequest } from '../src/pq/view.ts';
+import type { ViewMigration } from '../src/pq/view.ts';
 declare const QLYPHS_PQ_POLICY: Policy | null;
 /** A build that carries mainnet and a test network may bind one policy to each (extension
  * build.mjs). Absent, the single policy above applies. */
@@ -57,6 +53,13 @@ function witnessOffset(bundle: unknown): number {
   const offset = latest - now;
   return Math.abs(offset) <= CLOCK_SKEW_MS ? offset : 0;
 }
+/** The time a bundle just received is checked at: this device's clock, read after the offset, plus
+ * the witnesses' offset. Read in the other order, a millisecond passing between the two reads would
+ * place a fresh bundle before its own signature and refuse it as from the future. */
+function witnessNow(bundle: unknown): number {
+  const offset = witnessOffset(bundle);
+  return Date.now() + offset;
+}
 
 const DB = 'qlyphs-qpa-highwater-v1';
 async function database(): Promise<IDBDatabase> {
@@ -93,60 +96,43 @@ export interface AttestedLot {
 }
 /** Wait before the one new try when the witnesses cannot attest the best block yet. */
 const RETRY_MS = 1000;
-/** Terms of lot `lot` from both witnesses' attestation of the wallet's best block, `latest()`. If
- * they cannot attest it (a block they have not imported yet, a busy witness), one more try a second
- * later on the best block then; never on an older block, whose right may already be used. A lot
- * that the attested state shows as taken is refused at once. */
+/** Terms of lot `lot` from both witnesses' view of the asset at the wallet's best block, `latest()`.
+ * If they cannot attest it (a block they have not imported yet, a busy witness), one more try a
+ * second later on the best block then; never on an older block, whose right may already be used. A
+ * lot that the attested state shows as taken is refused at once. */
 export async function attestedLot(
   owner: string,
   genesis: string,
   asset: string,
   lot: number,
   latest: () => Promise<{ height: number; hash: string }>,
-  endpoint = new URL('/api/attestations/tip', self.location.href).href,
+  endpoint = new URL('/api/attestations/tip/view', self.location.href).href,
 ): Promise<AttestedLot> {
   requireThat(pins, 'Progressive mint disabled: trusted PQ witnesses are not configured');
-  const p = policy(pins);
-  requireThat(p.genesis === genesis, 'attestation network mismatch');
+  requireThat(policy(pins).genesis === genesis, 'attestation network mismatch');
   fromHex(owner, 32);
-  // Only a wallet-owned call site supplies the endpoint; never accept it from a dapp.
-  const base = new URL(endpoint);
-  requireThat(
-    !base.username && !base.password && !base.search && !base.hash,
-    'invalid attestation endpoint',
+  const { block, state: s } = await attestedView(
+    owner,
+    genesis,
+    { assets: [asset], symbols: [] },
+    latest,
+    endpoint,
   );
-  for (let attempt = 0; ; attempt++) {
-    const block = await latest();
-    fromHex(block.hash, 32);
-    const challenge = hex(crypto.getRandomValues(new Uint8Array(32)));
-    const url = new URL(base);
-    url.searchParams.set('block', block.hash);
-    url.searchParams.set('challenge', challenge);
-    let s: State;
-    try {
-      const bundle = await boundedJson(url.href);
-      s = verifyTipBundle(bundle, p, challenge, block, Date.now() + witnessOffset(bundle));
-    } catch (error) {
-      if (attempt > 0) throw error;
-      await new Promise((r) => setTimeout(r, RETRY_MS));
-      continue;
-    }
-    const next = progressiveLot(s, genesis, asset);
-    requireThat(
-      next.lot === BigInt(lot),
-      `Lot ${lot} is no longer the next lot; lot ${next.lot} is`,
-    );
-    const a = s.assets.get(asset)!;
-    return {
-      lot: next,
-      symbol: a.definition.symbol,
-      decimals: a.definition.decimals,
-      cap: a.definition.cap,
-      minted: a.minted,
-      creator: a.creator,
-      block: { height: block.height, hash: block.hash },
-    };
-  }
+  const next = progressiveLot(s, genesis, asset);
+  requireThat(
+    next.lot === BigInt(lot),
+    `Lot ${lot} is no longer the next lot; lot ${next.lot} is`,
+  );
+  const a = s.assets.get(asset)!;
+  return {
+    lot: next,
+    symbol: a.definition.symbol,
+    decimals: a.definition.decimals,
+    cap: a.definition.cap,
+    minted: a.minted,
+    creator: a.creator,
+    block,
+  };
 }
 /** What both witnesses attest about one progressive asset at `block`, with no expectation about
  * its next lot: a mint session takes its next lot from here, whatever its number, and judges a
@@ -170,10 +156,11 @@ export interface AttestedAsset {
   decimals: number;
   creator: string;
 }
-/** Bound on one attestation request: boundedJson's own default, which a caller's signal would
- * otherwise replace. */
-const REQUEST_MS = 12000;
-/** One progressive asset from both witnesses' attestation of the block `latest()` names. Same retry
+/** Bound on one attestation request: boundedJson's own default (READ_MS, 15 s), which a caller's
+ * signal would otherwise replace. The services the wallet asks bound their own work below it, so that
+ * their answer, a refusal included, arrives before the wallet gives up. */
+const REQUEST_MS = READ_MS;
+/** One progressive asset from both witnesses' view of it at the block `latest()` names. Same retry
  * rule as attestedLot: one more try a second later on `latest()` again, never on an older block. A
  * `latest` that always names the same block attests exactly that block. Once `signal` fires,
  * nothing more is fetched or retried, and the call rejects with the signal's reason. */
@@ -186,80 +173,71 @@ export async function attestedAsset(
   signal?: AbortSignal,
 ): Promise<AttestedAsset> {
   requireThat(pins, 'Progressive mint disabled: trusted PQ witnesses are not configured');
-  const p = policy(pins);
-  requireThat(p.genesis === genesis, 'attestation network mismatch');
+  requireThat(policy(pins).genesis === genesis, 'attestation network mismatch');
   fromHex(owner, 32);
   fromHex(asset, 40);
-  // Only a wallet-owned call site supplies the endpoint; never accept it from a dapp.
-  const base = new URL(endpoint);
-  requireThat(
-    !base.username && !base.password && !base.search && !base.hash,
-    'invalid attestation endpoint',
-  );
-  for (let attempt = 0; ; attempt++) {
-    signal?.throwIfAborted();
-    const block = await latest();
-    fromHex(block.hash, 32);
-    signal?.throwIfAborted();
-    const challenge = hex(crypto.getRandomValues(new Uint8Array(32)));
-    const url = new URL(base);
-    url.searchParams.set('block', block.hash);
-    url.searchParams.set('challenge', challenge);
-    const limit = AbortSignal.timeout(REQUEST_MS);
-    let s: State, parent: string;
-    try {
-      const bundle = await boundedJson(url.href, signal ? AbortSignal.any([signal, limit]) : limit);
-      s = verifyTipBundle(bundle, p, challenge, block, Date.now() + witnessOffset(bundle));
-      parent = signedParent(bundle);
-    } catch (error) {
-      // A stop is not a witness failure: it ends the attestation instead of earning a new try.
-      signal?.throwIfAborted();
-      if (attempt > 0) throw error;
-      await pause(RETRY_MS, signal);
-      continue;
-    }
-    const a = s.assets.get(asset);
-    const profile = a ? progressiveProfile(a.definition.policy) : null;
-    requireThat(a && profile, 'not a progressive asset');
-    const right = a.right ? { ...a.right } : null;
-    return {
-      block: { height: block.height, hash: block.hash },
-      parent,
-      profile,
-      cap: a.definition.cap,
-      lotSize: a.definition.cap / PROGRESSIVE_MINT_LOTS,
-      minted: a.minted,
-      right,
-      next:
-        right === null || a.minted === a.definition.cap ? null : progressiveLot(s, genesis, asset),
-      held: balanceOf(s, asset, owner),
-      symbol: a.definition.symbol,
-      decimals: a.definition.decimals,
-      creator: a.creator,
-    };
-  }
+  const {
+    block,
+    parent,
+    state: s,
+  } = await attestedView(owner, genesis, { assets: [asset], symbols: [] }, latest, endpoint, signal);
+  const a = s.assets.get(asset);
+  const profile = a ? progressiveProfile(a.definition.policy) : null;
+  requireThat(a && profile, 'not a progressive asset');
+  const right = a.right ? { ...a.right } : null;
+  return {
+    block,
+    parent,
+    profile,
+    cap: a.definition.cap,
+    lotSize: a.definition.cap / PROGRESSIVE_MINT_LOTS,
+    minted: a.minted,
+    right,
+    next:
+      right === null || a.minted === a.definition.cap ? null : progressiveLot(s, genesis, asset),
+    held: balanceOf(s, asset, owner),
+    symbol: a.definition.symbol,
+    decimals: a.definition.decimals,
+    creator: a.creator,
+  };
 }
-/** The fee grids at `block` as both witnesses attest them, with the attested state itself: the
- * wallet prices a rate-derived operation there and signs it with an era born exactly at `block`.
- * `schedule` is null while the fee schedule is not active at `block`. */
-export interface AttestedFees {
+
+/** What both witnesses attest about the records one operation reads (a curve trade, a lot mint, a
+ * fee quote), at the block `latest()` names: the operation is reviewed from `state`, which answers
+ * exactly those records and refuses any other read, and signed with an era born exactly at `block`.
+ * A view's size depends on its request, never on the size of the whole state. */
+export interface AttestedView {
   block: { height: number; hash: string };
-  schedule: ReturnType<typeof verifiedFeeSchedule>;
+  /** The parent of `block` as every witness statement signs it, so that the block before can be
+   * attested without trusting a header from the wallet's node. */
+  parent: string;
   state: State;
+  /** The curve activation the witnesses read the state under, while it is active at `block`. */
+  curve: CurveV3Rules | null;
+  /** The whole ledger's records and weight at `block`, against its admission lines: a curve token
+   * creation or a buy that a full ledger would refuse is checked against it before signing. */
+  ledger: LedgerSize;
+  /** The holdings of existing tokens the holdings line counts, while that line applies at `block`;
+   * null otherwise. A reading, not a reservation: the count can change before inclusion. */
+  holdings: number | null;
+  /** Where the token migration stands for the requested assets and symbols, from its closing height;
+   * null before. Decoded strictly with the view and signed with it. */
+  migration: ViewMigration | null;
 }
-/** Fee grids from both witnesses' attestation of the block `latest()` names. Same retry rule as
- * attestedAsset: one more try a second later on `latest()` again, never on an older block. */
-export async function attestedFees(
+/** The view of `owner`'s request at the block `latest()` names. Same retry rule as attestedAsset:
+ * one more try a second later on `latest()` again, never on an older block. */
+export async function attestedView(
   owner: string,
   genesis: string,
+  records: { assets: string[]; symbols: string[] },
   latest: () => Promise<{ height: number; hash: string }>,
   endpoint: string,
   signal?: AbortSignal,
-): Promise<AttestedFees> {
+): Promise<AttestedView> {
   requireThat(pins, 'Trusted PQ witnesses are not configured');
   const p = policy(pins);
   requireThat(p.genesis === genesis, 'attestation network mismatch');
-  fromHex(owner, 32);
+  const request = viewRequest({ owner, assets: records.assets, symbols: records.symbols });
   // Only a wallet-owned call site supplies the endpoint; never accept it from a dapp.
   const base = new URL(endpoint);
   requireThat(
@@ -275,11 +253,23 @@ export async function attestedFees(
     const url = new URL(base);
     url.searchParams.set('block', block.hash);
     url.searchParams.set('challenge', challenge);
+    setViewQuery(url, request);
     const limit = AbortSignal.timeout(REQUEST_MS);
-    let state: State;
+    let verified: ReturnType<typeof verifyViewBundle>;
     try {
-      const bundle = await boundedJson(url.href, signal ? AbortSignal.any([signal, limit]) : limit);
-      state = verifyTipBundle(bundle, p, challenge, block, Date.now() + witnessOffset(bundle));
+      const bundle = await boundedJson(
+        url.href,
+        signal ? AbortSignal.any([signal, limit]) : limit,
+        MAX_VIEW_BUNDLE_BYTES,
+      );
+      verified = verifyViewBundle(
+        bundle,
+        p,
+        challenge,
+        request,
+        { finality: 'tip', block },
+        witnessNow(bundle),
+      );
     } catch (error) {
       signal?.throwIfAborted();
       if (attempt > 0) throw error;
@@ -288,19 +278,14 @@ export async function attestedFees(
     }
     return {
       block: { height: block.height, hash: block.hash },
-      schedule: verifiedFeeSchedule({ state }),
-      state,
+      parent: verified.parent,
+      state: verified.state,
+      curve: verified.curve,
+      ledger: verified.ledger,
+      holdings: verified.holdings,
+      migration: verified.migration,
     };
   }
-}
-/** The parent hash that every statement of a verified tip bundle signs. verifyTipBundle already
- * refuses statements that disagree; checking again keeps the meaning of this value local. */
-function signedParent(bundle: unknown): string {
-  const parents = (bundle as Bundle).attestations.map((a) => a.statement.parentHash);
-  const parent = parents[0];
-  requireThat(parent !== undefined && parents.every((x) => x === parent), 'divergent parent');
-  fromHex(parent, 32);
-  return parent;
 }
 /** Resolves after `ms`, or rejects with the abort reason as soon as `signal` fires. */
 function pause(ms: number, signal?: AbortSignal): Promise<void> {

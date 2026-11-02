@@ -22,15 +22,16 @@ import {
   KEYS_CHANNEL,
   MAX_MESSAGE,
   POPUP_HEIGHT,
-  POPUP_NAME,
+  popupName,
   POPUP_WIDTH,
   REQUEST_CHANNEL,
   RESPONSE_CHANNEL,
   connectURL,
   exactOrigin,
+  keysRelease,
   validDocumentId,
 } from './protocol.ts';
-import type { DappHello, WireRequest } from './protocol.ts';
+import type { DappHello, KeysRelease, WireRequest } from './protocol.ts';
 import { pageFacts, sessionsSupported } from './session-browser.ts';
 export type { ProviderState, QlyphsProvider, WalletAccount };
 
@@ -140,16 +141,17 @@ function network(value: unknown): KeysNetwork | undefined {
   if (value === undefined || value === 'development' || value === 'mainnet') return value;
   throw new QlyphsError('INVALID_REQUEST', 'Invalid Qlyphs Keys network', 'not-submitted');
 }
-function origin(value: string): string {
-  if (typeof value !== 'string' || !exactOrigin(value))
-    throw new QlyphsError('INVALID_REQUEST', 'Invalid Qlyphs Keys origin', 'not-submitted');
-  if (typeof location !== 'undefined' && value === location.origin)
+/** The keys release a dapp names: an exact origin, or one and the path of a release under it. */
+function release(value: string): KeysRelease {
+  const named = typeof value === 'string' ? keysRelease(value) : null;
+  if (!named) throw new QlyphsError('INVALID_REQUEST', 'Invalid Qlyphs Keys origin', 'not-submitted');
+  if (typeof location !== 'undefined' && named.origin === location.origin)
     throw new QlyphsError(
       'INVALID_REQUEST',
       'Qlyphs Keys must run on its own origin',
       'not-submitted',
     );
-  return value;
+  return named;
 }
 function features() {
   const left = Math.max(0, Math.round(screenX + (outerWidth - POPUP_WIDTH) / 2)),
@@ -157,8 +159,8 @@ function features() {
   return `popup,width=${POPUP_WIDTH},height=${POPUP_HEIGHT},left=${left},top=${top}`;
 }
 /** Opens, or reuses, the named keys window. Never noopener: the popup needs its opener. */
-function openPopup(keys: string): Window | null {
-  const popup = window.open('', POPUP_NAME, features());
+function openPopup({ origin: keys, base }: KeysRelease): Window | null {
+  const popup = window.open('', popupName(keys, base), features());
   if (!popup) return null;
   let blank = false;
   try {
@@ -166,7 +168,7 @@ function openPopup(keys: string): Window | null {
   } catch {
     /* cross-origin: an existing keys window */
   }
-  if (blank) popup.location.replace(connectURL(keys, location.origin));
+  if (blank) popup.location.replace(connectURL(keys, location.origin, base));
   // Its document announced itself when it loaded, maybe to a page this one replaced (a reload of
   // the dapp): ask it again. Addressed to the keys origin, so a window showing anything else never
   // receives it.
@@ -204,11 +206,14 @@ type Pending = {
  * signSessionChallenge or disconnect and may reopen. A mint session is bound to the popup's channel: closing or reloading the popup stops
  * it. `declared`: the network the dapp says this keys origin signs for, used until the wallet
  * reports its own. */
-function make(keys: string, eager: boolean, declared?: KeysNetwork): QlyphsProvider {
+function make(named: KeysRelease, eager: boolean, declared?: KeysNetwork): QlyphsProvider {
+  // Messages are checked against the release's origin, which two releases may share: each provider
+  // only reads its own popup's window (event.source), named per release.
+  const keys = named.origin;
   const outstanding = new Map<string, Pending>();
   const queue: string[] = [];
   const listeners = new Map<WalletEvent, Set<(value: never) => void>>();
-  const cacheKey = 'qlyphs-keys:state:v1:' + keys;
+  const cacheKey = 'qlyphs-keys:state:v1:' + keys + (named.base === '/' ? '' : named.base);
   let popup: Window | null = null,
     ready = false,
     // The popup document this provider last saw announced: null when it named none (an older
@@ -385,7 +390,7 @@ function make(keys: string, eager: boolean, declared?: KeysNetwork): QlyphsProvi
       }
       return;
     }
-    popup = openPopup(keys);
+    popup = openPopup(named);
     if (!popup)
       throw new QlyphsError(
         'UNAVAILABLE',
@@ -635,8 +640,10 @@ function make(keys: string, eager: boolean, declared?: KeysNetwork): QlyphsProvi
   return provider;
 }
 
-/** `network`: what the keys origin signs for, until the wallet reports it. Needed for an HTTPS
- * keys origin that is not mainnet when the SDK is compiled from source without the build define. */
+/** `origin`: the keys origin, or the origin and path of a release served under one
+ * (`https://keys.example/<name>/`). `network`: what it signs for, until the wallet reports it. Needed
+ * for an HTTPS keys origin that is not mainnet when the SDK is compiled from source without the
+ * build define. */
 export interface KeysProviderOptions {
   origin?: string;
   network?: KeysNetwork;
@@ -645,7 +652,7 @@ export interface KeysProviderOptions {
 /** Opens Qlyphs Keys now; call it synchronously from a click. Ends on popup close or pagehide.
  * Closing the popup also stops a mint session started through it. */
 export function openKeysProvider(options: KeysProviderOptions & { origin: string }): QlyphsProvider {
-  return make(origin(options?.origin), true, network(options?.network));
+  return make(release(options?.origin), true, network(options?.network));
 }
 
 /** Opens Qlyphs Keys on the first connect, requestTransaction, requestMintSession,
@@ -656,7 +663,7 @@ export function openKeysProvider(options: KeysProviderOptions & { origin: string
  * a disconnect event. Pagehide cancels pending requests, including BFCache navigation. After
  * restoration, only a fresh explicit request opens the popup; no old request is replayed. */
 export function createKeysProvider(options: KeysProviderOptions = {}): QlyphsProvider {
-  return make(origin(options.origin ?? KEYS_ORIGIN), false, network(options.network));
+  return make(release(options.origin ?? KEYS_ORIGIN), false, network(options.network));
 }
 
 /** The extension wins when it is installed. */
