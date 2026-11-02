@@ -1,5 +1,7 @@
 # @qlyphs/provider
 
+Install: `npm install @qlyphs/provider`. Integrating a site: [the guide](../../docs/INTEGRATING.md).
+
 Browser-neutral public contract for Qlyphs Wallet discovery, requests,
 projected state/events, exact error codes and cancellation metadata. Network-agnostic:
 the wallet reports its pinned network (`'mainnet' | 'development'`) and genesis, and an

@@ -2,6 +2,7 @@
 export * from './wallet.ts';
 export * from './indexer.ts';
 export * from './identifiers.ts';
+export * from './address.ts';
 export * from './tracking.ts';
 export * from './fees.ts';
 export * from './inscriptions.ts';

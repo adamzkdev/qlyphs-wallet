@@ -190,7 +190,8 @@ const rpc = process.env.QLYPHS_EXTENSION_RPC ?? (withMainnet ? 'https://rpc1-mai
 const dapps = process.env.QLYPHS_EXTENSION_DAPP_ORIGINS
   ? JSON.parse(process.env.QLYPHS_EXTENSION_DAPP_ORIGINS)
   : withMainnet
-    ? // The Qlyphs sites: the QLYP app first (also the platform origin), then the OTC and the others.
+    ? // The Qlyphs sites, the QLYP app first (also the platform origin), then the OTC and the others;
+      // then partner applications, which get the same request-only access and each user's own grant.
       [
         'https://app.qlyphs.com',
         'https://otc.qlyphs.com',
@@ -201,6 +202,8 @@ const dapps = process.env.QLYPHS_EXTENSION_DAPP_ORIGINS
         'https://docs.qlyphs.com',
         'https://reserve.qlyphs.com',
         'https://graduation.qlyphs.com',
+        'https://x.rhea.finance',
+        'https://app.rhea.finance',
       ]
     : [
         api,

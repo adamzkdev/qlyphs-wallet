@@ -117,8 +117,8 @@ const MAINNET_DEFAULTS = {
   rpc: 'https://rpc.qlyphs.com',
   rpcFallback: 'https://rpc1-mainnet.quantus.com',
   explorer: 'https://qlyphs.com/explorer',
-  // The Qlyphs app and the OTC, as in the extension.
-  dapps: ['https://app.qlyphs.com', 'https://otc.qlyphs.com'],
+  // The Qlyphs app and the OTC, as in the extension, then partner applications.
+  dapps: ['https://app.qlyphs.com', 'https://otc.qlyphs.com', 'https://x.rhea.finance', 'https://app.rhea.finance'],
 };
 const demoOrigin = 'http://localhost:4411';
 const DEV_DEFAULTS = {

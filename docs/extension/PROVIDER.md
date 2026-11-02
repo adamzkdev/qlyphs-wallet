@@ -183,8 +183,8 @@ re-signs or re-broadcasts a payment whose outcome is uncertain.
 
 ## Mint sessions
 
-Mainnet and development builds, with the same limits. The Qlyphs Keys adapter offers them on development
-builds only for now ([Keys](../../apps/keys/README.md)). A mint session lets a dapp ask for up to N lots of one
+Mainnet and development builds, with the same limits, in the extension and in
+[Keys](../../apps/keys/README.md). A mint session lets a dapp ask for up to N lots of one
 progressive token in a single private review. After approval the wallet signs separate lot
 payments, one at a time, each built and checked like a single `mintProgressive` lot, until N lots are
 in a block, a limit is reached, the user stops it or its context ends. Lots and mint sessions exist only
@@ -637,7 +637,7 @@ The extension's default provider origins are:
 | Build | Exact allowed origins |
 | --- | --- |
 | Development | the compiled API origin (default `http://127.0.0.1:4400`), `http://127.0.0.1:4401`, `http://127.0.0.1:4402`, `http://127.0.0.1:4403`, `http://localhost:3001`, `http://localhost:3101` |
-| Mainnet | `https://app.qlyphs.com`, `https://otc.qlyphs.com`, `https://qlyphs.com`, `https://www.qlyphs.com`, `https://street.qlyphs.com`, `https://city.qlyphs.com`, `https://docs.qlyphs.com`, `https://reserve.qlyphs.com`, `https://graduation.qlyphs.com` |
+| Mainnet | `https://app.qlyphs.com`, `https://otc.qlyphs.com`, `https://qlyphs.com`, `https://www.qlyphs.com`, `https://street.qlyphs.com`, `https://city.qlyphs.com`, `https://docs.qlyphs.com`, `https://reserve.qlyphs.com`, `https://graduation.qlyphs.com`, `https://x.rhea.finance`, `https://app.rhea.finance` |
 | Switchable | both sets; only the selected network's origins may connect |
 
 `QLYPHS_EXTENSION_DAPP_ORIGINS` accepts 1–16 distinct exact origins at build time: loopback HTTP in
@@ -649,7 +649,7 @@ restrict ports. The allowlist only permits requesting connection; each origin mu
 own explicit account grant. RPC/API/PQ targets remain fixed separately.
 
 Qlyphs Keys has its own allowlist (`QLYPHS_KEYS_DAPP_ORIGINS`): production defaults to
-`https://app.qlyphs.com` and `https://otc.qlyphs.com`; development defaults to the API origin, `http://127.0.0.1:4400`, ports
+`https://app.qlyphs.com`, `https://otc.qlyphs.com`, `https://x.rhea.finance` and `https://app.rhea.finance`; development defaults to the API origin, `http://127.0.0.1:4400`, ports
 4401–4403 on `127.0.0.1`, `http://localhost:3001`, `http://127.0.0.1:3001`, and its demo at
 `http://localhost:4411`. Inspect `BUILD.json` for the exact origins of an installed build.
 

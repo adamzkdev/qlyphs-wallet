@@ -77,7 +77,8 @@ Both run the same wallet code: the same vault, signing and UI. Only the browser 
 The popup only talks to its opener, and only when the opener's origin is on the build's allowlist.
 The origin it checks is the browser's `MessageEvent.origin`, compared exactly, never a value the dapp
 sends. Dapps talk to either form of the wallet through one interface,
-[`QlyphsProvider`](packages/provider).
+[`QlyphsProvider`](packages/provider). To add the wallet to a site, read
+[Integrating a site](docs/INTEGRATING.md).
 
 ## Verify that keys.qlyphs.com runs this code
 
@@ -127,7 +128,7 @@ source modules. For mainnet build flags and pins, see the
 | `deploy/keys.Dockerfile` | the exact build that serves keys.qlyphs.com |
 | `deploy/mainnet/pins.json` | the Quantus mainnet genesis, runtime and activation pins |
 | `deploy/mainnet/witness-policy.json` | the reviewed mainnet witness policy (public keys and rules hash) the mainnet builds compile in |
-| `docs/` | [mainnet notes](docs/MAINNET.md), [extension security model](docs/extension/SECURITY.md), [provider contract](docs/extension/PROVIDER.md), [store packaging](docs/extension/DISTRIBUTION.md) |
+| `docs/` | [integrating a site](docs/INTEGRATING.md), [mainnet notes](docs/MAINNET.md), [extension security model](docs/extension/SECURITY.md), [provider contract](docs/extension/PROVIDER.md), [store packaging](docs/extension/DISTRIBUTION.md) |
 
 This repository mirrors the wallet part of the private Qlyphs monorepo. The mirror is regenerated
 from reviewed source commits and keeps the same paths and build inputs, so releases can be reproduced. Each commit

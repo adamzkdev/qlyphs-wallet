@@ -238,10 +238,13 @@ If a check fails, do not use the site, and report it (see [Publish a release](#p
 
 ## For dapps
 
+A new integration starts with [Integrating a site](../../docs/INTEGRATING.md). Install this SDK with
+`npm install @qlyphs/keys-sdk`; inside this repository it is `@qlyphs/keys/sdk`.
+
 Use a persistent provider when the dapp should retain its public account display between popups:
 
 ```ts
-import { createKeysProvider } from '@qlyphs/keys/sdk';
+import { createKeysProvider } from '@qlyphs/keys-sdk';
 
 const provider = createKeysProvider({ origin: 'https://keys.qlyphs.com' });
 button.onclick = () => {
@@ -305,7 +308,7 @@ cache as an authentication credential.
 For a provider whose interactive session ends with its popup, use `openKeysProvider` instead:
 
 ```ts
-import { openKeysProvider } from '@qlyphs/keys/sdk';
+import { openKeysProvider } from '@qlyphs/keys-sdk';
 
 button.onclick = () => {
   const provider = openKeysProvider({ origin: 'https://keys.qlyphs.com' });
