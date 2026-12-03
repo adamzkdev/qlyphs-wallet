@@ -1,0 +1,20 @@
+{
+  "name": "@qlyphs/provider",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/provider/src/index.d.ts",
+      "default": "./dist/provider/src/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "../../apps/extension/node_modules/.bin/tsc -p tsconfig.build.json",
+    "typecheck": "../../apps/extension/node_modules/.bin/tsc --noEmit -p tsconfig.json"
+  }
+}

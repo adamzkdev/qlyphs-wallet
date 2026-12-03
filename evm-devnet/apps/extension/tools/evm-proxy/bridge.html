@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qlyphs EVM proxy</title>
+<link rel="stylesheet" href="/bridge.css">
+<script src="/bridge.js" defer></script>
+</head>
+<body>
+<main>
+  <h1>Qlyphs EVM proxy</h1>
+  <p>Keep this tab open while forge or cast uses the proxy. Every transaction they ask for opens the
+    wallet's review; nothing is signed without your approval there.</p>
+  <button id="connect" type="button" disabled>Connect the wallet</button>
+  <dl>
+    <dt>Status</dt><dd id="status">Waiting for the Qlyphs wallet</dd>
+    <dt>Account</dt><dd id="account">None</dd>
+    <dt>Last request</dt><dd id="last">None</dd>
+  </dl>
+</main>
+</body>
+</html>

@@ -1,0 +1,32 @@
+{
+  "name": "@qotc/wallet-extension",
+  "version": "0.9.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "build:hetzner": "QLYPHS_EXTENSION_HETZNER=1 QLYPHS_EXTENSION_OUTPUT=dist-hetzner node build.mjs"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "0.7.1",
+    "@qotc/chain": "workspace:*",
+    "@qotc/native": "workspace:*",
+    "@quantus-network/wasm": "1.0.0",
+    "@scure/bip39": "2.4.0",
+    "geist": "^1.7.2",
+    "qrcode": "^1.5.4"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4.13.0",
+    "@playwright/test": "^1.55.0",
+    "@types/node": "^24.13.5",
+    "@types/qrcode": "^1.5.6",
+    "esbuild": "0.28.2",
+    "jsqr": "^1.4.0",
+    "typescript": "~6.0.3"
+  }
+}

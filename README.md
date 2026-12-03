@@ -13,6 +13,10 @@ Every release can be rebuilt from this repository and checked byte for byte agai
 
 ---
 
+## Qlyphs EVM devnet
+
+The [EVM development extension](evm-devnet/apps/extension/README.md) connects to chain 73572006. [Install the Chrome build and open the demo apps](https://qlyphs-devnet.159-69-3-19.sslip.io/wallet/).
+
 ## Why
 
 Quantus is a post-quantum chain: accounts sign with ML-DSA (Dilithium), not ECDSA or sr25519. The
