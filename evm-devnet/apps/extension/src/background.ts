@@ -391,8 +391,9 @@ async function readState(): Promise<void> {
     if (SWITCHABLE) placeManifests(s);
     if (s.vault && SWITCHABLE) validateVault(s.vault, s.vault.genesis);
     else if (s.vault) {
-      requireThat(s.manifest, 'Missing network configuration');
-      validateVault(s.vault, s.manifest!.genesis);
+      const genesis = activeVaultGenesis(s);
+      requireThat(genesis, 'Missing network configuration');
+      validateVault(s.vault, genesis!);
     }
     if (s.passkey) {
       try {
@@ -414,7 +415,7 @@ async function readState(): Promise<void> {
         s.accountIndex = 1;
       }
     }
-    validateAccounts(s, SWITCHABLE ? undefined : s.manifest?.genesis, root.replace(/\/$/, ''));
+    validateAccounts(s, SWITCHABLE ? undefined : activeVaultGenesis(s), root.replace(/\/$/, ''));
     if (s.access) {
       const roots = records(s).filter((a) => !a.derived);
       requireThat(
@@ -633,8 +634,8 @@ function changingAccountAllowed(): void {
   );
 }
 // The EVM-only extension binds its encrypted vault and site permissions to the compiled EVM genesis.
-function activeVaultGenesis(): string | undefined {
-  return HOSTED_EVM ? EVM_NETWORK?.genesis : state.manifest?.genesis;
+function activeVaultGenesis(saved: Pick<Stored, 'manifest'> = state): string | undefined {
+  return HOSTED_EVM ? EVM_NETWORK?.genesis : saved.manifest?.genesis;
 }
 function account(): Account {
   requireThat(state.vault && activeVaultGenesis(), 'Finish wallet setup in the extension');
