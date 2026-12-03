@@ -598,6 +598,8 @@ function pairs(id: string, items: readonly Row[]) {
   };
   $('review-summary').replaceChildren(
     ...[...groups].map(([title, values]) => {
+      if (title === 'Account & network' && HOSTED_EVM && pending?.evmHandle)
+        return reviewList(values);
       if (title === 'Account & network' && !showDetails && pending)
         return reviewList([
           [
