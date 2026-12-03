@@ -35,6 +35,7 @@ import { ENDPOINT_ERRORS } from './endpoints.ts';
 import { reasonLine, reasonOf } from './reasons.ts';
 import { FAILURE_REASON_CODES } from '../../../packages/provider/src/index.ts';
 import { SOLANA_VAULT_ERRORS } from './solana-vault-copy.ts';
+import { HOSTED_EVM } from './evm-network.ts';
 import { EVM_ERRORS } from './evm-copy.ts';
 import { PQ128_ERRORS } from './pq128-copy.ts';
 // Mainnet talks to hosted services, not a local node. Both wordings are known-safe messages; the
@@ -196,11 +197,18 @@ const shown = new Set([
   ...Object.values(REWORDED),
   ...FAILURE_REASON_CODES.map(reasonLine),
 ]);
-export function uiError(error: unknown): string {
+export function uiError(error: unknown, action?: string): string {
   const message = error instanceof Error ? error.message : '';
   if (Object.hasOwn(REWORDED, message)) return REWORDED[message]!;
   if (message === 'Unsupported UI operation')
     return 'The wallet background does not support this request. Reload the extension to finish updating.';
+  if (HOSTED_EVM) {
+    if (message === 'The onboarding sponsor did not answer')
+      return 'The devnet sponsor is unavailable. Reopen your EVM account and retry the pending enrollment.';
+    if (message === 'Failed to fetch' || message === 'NetworkError when attempting to fetch resource.' ||
+        (error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name)))
+      return 'The Qlyphs EVM devnet did not answer. Check the connection and retry.';
+  }
   if (error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name))
     return pick(TIMEOUT_MAINNET, TIMEOUT_DEV);
   if (
@@ -219,5 +227,11 @@ export function uiError(error: unknown): string {
   // Any other refusal the wallet knows is named by its reason, never by its internal message.
   const reason = reasonOf(error);
   if (reason) return reasonLine(reason);
+  if (HOSTED_EVM) {
+    if (action === 'status') return 'The EVM wallet could not open its saved data. Reload the extension from chrome://extensions and reopen it.';
+    if (action === 'create') return 'The local EVM vault could not be created. Reopen the extension and retry.';
+    if (action?.startsWith('pq128-enroll')) return 'EVM enrollment could not continue. Reopen your EVM account to resume it.';
+    return 'The EVM wallet could not complete this request. Reopen the wallet and check its account and activity.';
+  }
   return pick(FALLBACK_MAINNET, FALLBACK_DEV);
 }

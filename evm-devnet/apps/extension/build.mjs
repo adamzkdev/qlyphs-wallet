@@ -232,7 +232,8 @@ const STORE_SUMMARY =
   'Self-custody wallet for Quantus. Hold and send QTC, and review every transaction before you sign it.';
 if (STORE_SUMMARY.length > 132) throw Error('Store summary exceeds 132 characters');
 const require = createRequire(import.meta.url);
-const { version } = JSON.parse(await readFile('package.json', 'utf8'));
+const { version: packageVersion } = JSON.parse(await readFile('package.json', 'utf8'));
+const version = hosted ? packageVersion + '.1' : packageVersion;
 const dist = process.env.QLYPHS_EXTENSION_OUTPUT ?? 'dist';
 if (!/^dist(?:-[a-z0-9-]+)?$/.test(dist))
   throw Error('Build output must be a local dist directory');

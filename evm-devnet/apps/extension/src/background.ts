@@ -1023,7 +1023,9 @@ async function createJob(
   const a = account();
   if (kind !== 'connect') {
     requireThat(!walletBusy, 'Another operation is pending; finish it before trying again');
-    requireThat(state.backed, 'Save and acknowledge your recovery backup first');
+    // Hosted PQ128 calls use their own master. prepareTransaction checks its backup and registration.
+    if (!(HOSTED_EVM && kind === 'evm' && PQ128))
+      requireThat(state.backed, 'Save and acknowledge your recovery backup first');
     if (connection) requireThat(permitted(connection), 'Connect this site first');
     walletBusy = true;
   }
@@ -1773,7 +1775,7 @@ const NEW_PHRASE_ATTEMPTS = 8;
  * have not seen yet.
  */
 async function newPhrase(): Promise<string> {
-  if (!EVM_ENABLED) return generateMnemonic();
+  if (!EVM_ENABLED || HOSTED_EVM) return generateMnemonic();
   const signer = await wasm();
   for (let attempt = 0; attempt < NEW_PHRASE_ATTEMPTS; attempt++) {
     const phrase = generateMnemonic();
@@ -3685,8 +3687,8 @@ async function handleUI(message: unknown, sender: UISender): Promise<unknown> {
       const epoch = session.epoch;
       let clear: Uint8Array | undefined;
       try {
-        if (HOSTED_EVM) await checkEvmNetwork();
-        else await network(state.manifest);
+        // The local container is bound to the compiled genesis. Enrollment and signing check the live chain.
+        if (!HOSTED_EVM) await network(state.manifest);
         const backup =
           action === 'restore' ? parseWalletBackup(m.backup, activeVaultGenesis()!) : undefined;
         const phrase =
@@ -3763,7 +3765,7 @@ async function handleUI(message: unknown, sender: UISender): Promise<unknown> {
         else rememberVaultKey();
         return {
           account: account(),
-          ...(action === 'create' ? { phrase } : {}),
+          ...(action === 'create' && !HOSTED_EVM ? { phrase } : {}),
         };
       } finally {
         clear?.fill(0);
@@ -4479,7 +4481,8 @@ browser.runtime.onMessage.addListener((message, sender, respond) => {
     })
     .catch((error) => {
       publishStates();
-      respond({ error: uiError(error) });
+      const action = message && typeof message === 'object' && 'action' in message ? message.action : undefined;
+      respond({ error: uiError(error, typeof action === 'string' ? action : undefined) });
     });
   // Callback + true is supported by both browsers; no dependence on gradual
   // Chrome rollout of Promise-returning onMessage listeners.

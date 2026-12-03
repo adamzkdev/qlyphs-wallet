@@ -728,7 +728,7 @@ function guardApproval() {
     ((pending.kind === 'transaction' ||
       pending.kind === 'signin' ||
       pending.kind === 'vault' ||
-      pending.kind === 'evm') &&
+      (pending.kind === 'evm' && !(HOSTED_EVM && pending.pq128))) &&
       (!state?.unlocked || !state.backed)) ||
     (pending.kind === 'session' && (!pending.session || !state?.backed || blocked !== null));
   $<HTMLButtonElement>('reject').disabled = busy;
@@ -810,7 +810,7 @@ function onboarding(screen: OnboardingScreen, focus = true) {
     ))
       input.disabled = view.hidden;
   }
-  $('onboarding-back').hidden = screen === 'choice';
+  $('onboarding-back').hidden = screen === 'choice' || (HOSTED_EVM && screen === 'create');
   $('onboarding-progress').textContent = {
     choice: 'Set up your wallet',
     create: 'Create wallet',
@@ -4492,11 +4492,12 @@ form('create-form', async () => {
   }
   message('');
   try {
-    const v = await call<{ phrase: string }>('create', {
+    const v = await call<{ phrase?: string }>('create', {
       password: value('new-password'),
     });
     await render();
-    showPhrase(v.phrase);
+    if (HOSTED_EVM) openPanel('pq128-panel', $('hosted-open'));
+    else if (v.phrase) showPhrase(v.phrase);
     message('');
   } finally {
     clearSecrets();
@@ -4994,6 +4995,9 @@ function requireSigning() {
 if (HOSTED_EVM) {
   document.body.classList.add('hosted-evm');
   $('hosted-home').hidden = false;
+  $('create-password-title').textContent = 'Protect your EVM wallet';
+  const hint = $('create-form').querySelector('.intro');
+  if (hint) hint.textContent = 'This password unlocks the wallet on this device. Next, create or restore your Qlyphs EVM account.';
   $('hosted-open').onclick = () => openPanel('pq128-panel', $('hosted-open'));
   $('hosted-lock').onclick = () => $('lock').click();
 }
@@ -5767,7 +5771,7 @@ window.addEventListener('pagehide', () => {
   clearSecrets();
   $('phrase').textContent = '';
 });
-onboarding('choice', false);
+onboarding(HOSTED_EVM ? 'create' : 'choice', false);
 void task(async () => {
   await render();
   if (!requestId && state?.account) await balances();
