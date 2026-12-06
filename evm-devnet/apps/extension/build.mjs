@@ -58,7 +58,10 @@ if (
 // The Qlyphs EVM devnet is a development feature too: only the fixed development build signs type
 // 0x51 transactions for it, on its one compiled network. Its node defaults to the local one.
 const hosted = process.env.QLYPHS_EXTENSION_HETZNER === '1';
-const hostedOrigin = 'https://qlyphs-devnet.159-69-3-19.sslip.io';
+const hostedProfile = process.env.QLYPHS_HOSTED_PROFILE;
+const hostedOrigin = process.env.QLYPHS_HOSTED_ORIGIN ?? 'https://qlyphs-devnet.159-69-3-19.sslip.io';
+if ((hostedProfile || process.env.QLYPHS_HOSTED_ORIGIN) && (!hosted || !hostedProfile || !process.env.QLYPHS_HOSTED_ORIGIN))
+  throw Error('A custom hosted build requires its deployment profile and origin together');
 if (hosted && (networkName !== 'development' || ['QLYPHS_EXTENSION_DAPP_ORIGINS', 'QLYPHS_EXTENSION_EVM_RPC', 'QLYPHS_EXTENSION_EVM_NETWORK'].some((k) => process.env[k] !== undefined)))
   throw Error('The hosted devnet build requires its fixed network and origin');
 const evmDevnet = networkName === 'development';
@@ -66,7 +69,7 @@ for (const name of ['QLYPHS_EXTENSION_EVM_RPC', 'QLYPHS_EXTENSION_EVM_NETWORK'])
   if (process.env[name] !== undefined && !evmDevnet) throw Error(`${name} is only read by a development build`);
 const evm = evmDevnet
   ? {
-      ...(hosted ? evmNetworkFile(JSON.parse(await readFile('hetzner-devnet.json', 'utf8'))) : process.env.QLYPHS_EXTENSION_EVM_NETWORK
+      ...(hosted ? evmNetworkFile(JSON.parse(await readFile(hostedProfile ?? 'hetzner-devnet.json', 'utf8'))) : process.env.QLYPHS_EXTENSION_EVM_NETWORK
         ? evmNetworkFile(JSON.parse(await readFile(process.env.QLYPHS_EXTENSION_EVM_NETWORK, 'utf8')))
         : {
             name: 'Qlyphs EVM devnet',
@@ -233,7 +236,7 @@ const STORE_SUMMARY =
 if (STORE_SUMMARY.length > 132) throw Error('Store summary exceeds 132 characters');
 const require = createRequire(import.meta.url);
 const { version: packageVersion } = JSON.parse(await readFile('package.json', 'utf8'));
-const version = hosted ? packageVersion + '.1' : packageVersion;
+const version = hosted ? packageVersion + '.2' : packageVersion;
 const dist = process.env.QLYPHS_EXTENSION_OUTPUT ?? 'dist';
 if (!/^dist(?:-[a-z0-9-]+)?$/.test(dist))
   throw Error('Build output must be a local dist directory');
@@ -325,6 +328,7 @@ function checkOrigins(mainnet, values) {
 }
 if (hosted) {
   checkOrigins(false, [api, rpc]);
+  checkOrigins(new URL(hostedOrigin).protocol === 'https:', [hostedOrigin]);
   if (evm.rpc !== hostedOrigin || evm.pq128.sponsor !== hostedOrigin + '/wallet-sponsor') throw Error('Unexpected hosted wallet endpoint');
 } else {
   checkOrigins(withMainnet, [api, rpc, ...dapps, ...(evm ? [evm.rpc] : []), ...(evm?.pq128?.sponsor ? [evm.pq128.sponsor] : [])]);
@@ -469,7 +473,7 @@ for (const target of ['chrome', 'firefox']) {
     format: 'iife',
   });
   // The EVM screen's markup ships only in a build that serves the network.
-  const ui = await readFile('public/ui.html', 'utf8');
+  const ui = (await readFile('public/ui.html', 'utf8')).replace('{{HOSTED_CHAIN_ID}}', String(evm?.chainId ?? ''));
   const evmMarkup = /[ \t]*<!-- evm:[^>]*-->[\s\S]*?<!-- \/evm -->\n/g;
   if ((ui.match(evmMarkup) ?? []).length !== 2) throw Error('ui.html: expected two EVM markup blocks');
   await writeFile(`${outdir}/ui.html`, evm ? ui : ui.replace(evmMarkup, ''));
