@@ -1,17 +1,17 @@
 {
   "name": "Qlyphs EVM Hetzner devnet",
-  "chainId": 73572007,
-  "domain": "qlyphs:hetznerlab:1",
-  "genesis": "0x2847692a020a84a4ff64972d43d2b7f7865d02190b4c62bb9566690bfaa0e191",
+  "chainId": 73572008,
+  "domain": "qlyphs:hetznerlab:2",
+  "genesis": "0x446e383fd383fd03cf61a8f6abdbdebeb5286ca9a0bcde30e529e9869a24b484",
   "confirmations": 3,
   "followDepth": 12,
   "proofOfWork": {
-    "evmRules": "osaka/pq128/v3.1+lean-v2+shield-v1",
+    "evmRules": "osaka/pq128/v3.1+lean-v2+shield-v1+share-v1",
     "subsidyMaturity": 300,
     "subsidyGwei": 2000000000
   },
   "pq128": {
-    "networkId": "0xb52a41aa24fb4102e8aff5a200dec6d11a3be491281cff66a85feb8b57c61920fdfc98538ae8696fac0ed65610f2b57080789f89b7f9013c364134209698b61a",
+    "networkId": "0x7d7f7a4a1bfb3daa5996f7d04e0484c3c43ad48b571b9bec00d1a4ac16e958d9b999c56a0a858e71ced10641a743ac58d711e8f0fe7a4b8ea874fb6fb1f20a65",
     "depth": 3,
     "sponsor": "https://qlyphs-devnet.159-69-3-19.sslip.io/wallet-sponsor"
   }
